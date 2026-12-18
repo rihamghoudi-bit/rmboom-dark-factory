@@ -227,7 +227,7 @@ class State:
                                 w *= 10
                             newly += w
                     net = cw - newly
-                    if best is None or net > best[0]:
+                    if best is None or net >= best[0]:
                         best = (net, vs, closed, vt)
                 if best:
                     if POLICY == 'start':
