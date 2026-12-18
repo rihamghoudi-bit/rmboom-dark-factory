@@ -99,6 +99,8 @@ class State:
         self.plans = {}
         self.highest = 0
         self.idem = {}
+        self.sorted_keys = None
+        self.contain = {}   # pkg -> {vstr: frozenset(aids)}
         if reset:
             for t in reset['teams']:
                 self.teams[t['team_id']] = True
@@ -161,6 +163,7 @@ class State:
         return out
 
     def refresh_dep(self, did, day):
+        self.sorted_keys = None
         now = self.holding(did)
         cur = self.exp_by_dep.setdefault(did, set())
         for aid in list(cur):
@@ -171,6 +174,16 @@ class State:
             if aid not in cur:
                 cur.add(aid)
                 self.exps[(did, aid)] = {'opened': day, 'fix_by': day + fixdays(self.advs[aid]['severity'])}
+
+    def contain_map(self, pkg):
+        m = self.contain.get(pkg)
+        if m is None:
+            m = {}
+            advs = self.adv_by_pkg.get(pkg, ())
+            for vt, vs in self.rel_sorted.get(pkg, ()):
+                m[vs] = frozenset(a for a in advs if in_ranges(self.advs[a]['ranges'], vt))
+            self.contain[pkg] = m
+        return m
 
     # ---- planner
     def make_plan(self, day, slots):
@@ -191,10 +204,14 @@ class State:
                 cur = parse_ver(d['packages'][pkg])
                 opens = bypkg[pkg]
                 best = None
+                cmap = self.contain_map(pkg)
+                openset = set(opens)
+                crit = d['criticality']
                 for vt, vs in self.rel_sorted.get(pkg, ()):
                     if vt <= cur:
                         continue
-                    closed = [a for a in opens if not in_ranges(self.advs[a]['ranges'], vt)]
+                    cont = cmap[vs]
+                    closed = [a for a in opens if a not in cont]
                     if not closed:
                         continue
                     if POLICY == 'start':
@@ -202,10 +219,10 @@ class State:
                         break
                     cw = sum(self.weight(did, a, day, self.exps[(did, a)]['fix_by']) for a in closed)
                     newly = 0
-                    for a in self.adv_by_pkg.get(pkg, ()):
-                        if a not in opens and in_ranges(self.advs[a]['ranges'], vt):
+                    for a in cont:
+                        if a not in openset:
                             av = self.advs[a]
-                            w = d['criticality'] * av['severity']
+                            w = crit * av['severity']
                             if av['exploited_day'] is not None and av['exploited_day'] <= day:
                                 w *= 10
                             newly += w
@@ -286,8 +303,12 @@ class Store:
         self.fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
 
     def append(self, entry):
+        import time
+        t0 = time.time()
         os.write(self.fd, (json.dumps(entry) + '\n').encode())
-        os.fsync(self.fd)
+        os.fdatasync(self.fd)
+        if time.time() - t0 > 0.2 and os.environ.get('SLOWLOG'):
+            print('SLOW fdatasync', round(time.time() - t0, 3), file=sys.stderr, flush=True)
 
 
 # ---------------- routes
@@ -536,6 +557,7 @@ class Service:
         lst = st.rel_sorted.setdefault(p, [])
         lst.append((parse_ver(v), v))
         lst.sort()
+        st.contain.pop(p, None)
         return 201, {'release': {'package': p, 'version': v, 'day': b['day']}}
 
     def h_advisories(self, st, caller, ids, b):
@@ -548,6 +570,8 @@ class Service:
                         'severity': b['severity'], 'likelihood': b['likelihood'],
                         'published_day': b['day'], 'exploited_day': None}
         st.adv_by_pkg.setdefault(b['package'], []).append(aid)
+        st.contain.pop(b['package'], None)
+        st.sorted_keys = None
         for did, d in st.deps.items():
             v = d['packages'].get(b['package'])
             if v is not None and in_ranges(rng, parse_ver(v)):
@@ -624,18 +648,24 @@ class Service:
                 raise V('after')
             after = tuple(parts)
         team = caller[5:] if caller.startswith('team:') else None
-        keys = []
-        for k in st.exps:
-            if did is not None and k[0] != did:
-                continue
+        import bisect
+        if did is not None:
+            allk = sorted((did, a) for a in st.exp_by_dep.get(did, ()))
+        else:
+            if st.sorted_keys is None:
+                st.sorted_keys = sorted(st.exps)
+            allk = st.sorted_keys
+        i = bisect.bisect_right(allk, after) if after is not None else 0
+        out = []
+        n = len(allk)
+        while i < n and len(out) <= limit:
+            k = allk[i]
+            i += 1
             if team is not None and st.deps[k[0]]['team_id'] != team:
                 continue
-            if after is not None and not k > after:
-                continue
-            keys.append(k)
-        keys.sort()
-        more = len(keys) > limit
-        return 200, {'exposures': [st.exp_rec(k) for k in keys[:limit]], 'has_more': more}
+            out.append(k)
+        more = len(out) > limit
+        return 200, {'exposures': [st.exp_rec(k) for k in out[:limit]], 'has_more': more}
 
     # ---- entry from HTTP
     def handle(self, method, rawpath, headers, raw):
@@ -745,8 +775,13 @@ class H(BaseHTTPRequestHandler):
     def do_any(self):
         n = int(self.headers.get('Content-Length') or 0)
         raw = self.rfile.read(n) if n else b''
+        import time
+        t0 = time.time()
         try:
             status, payload = SVC.handle(self.command, self.path, self.headers, raw)
+            dt = time.time() - t0
+            if dt > 0.2 and os.environ.get('SLOWLOG'):
+                print('SLOW', self.command, self.path, round(dt, 3), file=sys.stderr, flush=True)
         except Exception as e:
             import traceback
             traceback.print_exc()
