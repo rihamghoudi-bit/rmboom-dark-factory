@@ -9,6 +9,13 @@ POLICY = os.environ.get('POLICY', '')
 VARIANT = os.environ.get('VARIANT', 'look')
 
 
+class RawJson:
+    __slots__ = ('data',)
+
+    def __init__(self, obj):
+        self.data = json.dumps(obj).encode()
+
+
 class Err(Exception):
     def __init__(self, status, code, msg=''):
         self.status, self.code, self.msg = status, code, msg or code
@@ -701,7 +708,11 @@ class Service:
         return 200, {'deployment': st.dep_rec(ids[0])}
 
     def h_get_dep(self, st, caller, ids, q):
-        return 200, {'deployment': st.dep_rec(ids[0])}
+        ck = ('dep', ids[0])
+        c = st.cache.get(ck)
+        if c is None:
+            c = st.cache[ck] = (200, RawJson({'deployment': st.dep_rec(ids[0])}))
+        return c
 
     def h_plans(self, st, caller, ids, b):
         if b['day'] in st.plans:
@@ -717,7 +728,8 @@ class Service:
     def h_summary(self, st, caller, ids, q):
         c = st.cache.get('summary')
         if c is None:
-            c = st.cache['summary'] = self._summary(st)
+            status, obj = self._summary(st)
+            c = st.cache['summary'] = (status, RawJson(obj))
         return c
 
     def _summary(self, st):
@@ -736,7 +748,8 @@ class Service:
         ck = ('exp', caller if caller.startswith('team:') else 'ops', tuple(sorted(q.items())))
         c = st.cache.get(ck)
         if c is None:
-            c = st.cache[ck] = self._exposures(st, caller, ids, q)
+            status, obj = self._exposures(st, caller, ids, q)
+            c = st.cache[ck] = (status, RawJson(obj))
         return c
 
     def _exposures(self, st, caller, ids, q):
@@ -780,11 +793,48 @@ class Service:
     def handle(self, method, rawpath, headers, raw):
         if urlparse(rawpath).path == '/health' and method == 'GET':
             return 200, {'status': 'ok'}
-        res = self._handle(method, rawpath, headers, raw)
+        res = self.fast_get(method, rawpath, headers)
+        if res is None:
+            res = self._handle(method, rawpath, headers, raw)
         with self.cv:
             need = self.seq
         self.wait_durable(need)   # nothing is answered before everything it could reflect is on disk
         return res
+
+    def fast_get(self, method, rawpath, headers):
+        """Serve an already-cached read without taking the mutation lock."""
+        if method != 'GET':
+            return None
+        u = urlparse(rawpath)
+        path = u.path
+        st = self.st
+        auth = headers.get('Authorization') or ''
+        if not auth.startswith('Bearer '):
+            return None
+        caller = st.tok.get(auth[7:])
+        if caller is None:
+            return None
+        team = caller[5:] if caller.startswith('team:') else None
+        if path == '/summary':
+            if caller != 'ops':
+                return None
+            return st.cache.get('summary')
+        if path == '/exposures':
+            if team is None and caller != 'ops':
+                return None
+            q = {}
+            for k, v in parse_qs(u.query, keep_blank_values=True).items():
+                if len(v) != 1:
+                    return None
+                q[k] = v[0]
+            return st.cache.get(('exp', caller if team else 'ops', tuple(sorted(q.items()))))
+        if path.startswith('/deployments/') and path.count('/') == 2:
+            did = path[13:]
+            d = st.deps.get(did)
+            if d is None or (team is not None and d['team_id'] != team) or (team is None and caller != 'ops'):
+                return None
+            return st.cache.get(('dep', did))
+        return None
 
     def _handle(self, method, rawpath, headers, raw):
         u = urlparse(rawpath)
@@ -904,7 +954,7 @@ class H(BaseHTTPRequestHandler):
             import traceback
             traceback.print_exc()
             status, payload = 500, {'error': {'code': 'internal', 'message': str(e)}}
-        body = b'' if payload is None else json.dumps(payload).encode()
+        body = b'' if payload is None else payload.data if isinstance(payload, RawJson) else json.dumps(payload).encode()
         self.send_response(status)
         if body:
             self.send_header('Content-Type', 'application/json; charset=utf-8')
