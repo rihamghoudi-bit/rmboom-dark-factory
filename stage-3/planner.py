@@ -9,8 +9,8 @@ POLICY = os.environ.get('POLICY', '')
 VARIANT = os.environ.get('VARIANT', 'look')
 NEWLY_W = float(os.environ.get('NEWLY_W', '1'))
 GAP = float(os.environ.get('GAP', '0.5'))
-BUDGET = float(os.environ.get('PLAN_BUDGET', '0.5'))      # seconds a plan may take
-SOFT = float(os.environ.get('PLAN_SOFT', '0.25'))   # seconds after which no more bundle options are searched
+BUDGET = float(os.environ.get('PLAN_BUDGET', '0.7'))      # seconds a plan may take
+SOFT = float(os.environ.get('PLAN_SOFT', '0.3'))   # seconds after which no more bundle options are searched
 INF = float('inf')
 
 
@@ -29,6 +29,8 @@ class Ctx:
         self.chosen = {}          # did -> {key: (text, order)}
         self.selected = set()     # slot items taken by the plan
         self.rq = {}
+        self.nc = {}
+        self.fail = {}
         self.t0 = time.time()
 
     def late(self):
@@ -69,12 +71,19 @@ class Ctx:
         return None
 
     def newer(self, did, key, taken):
-        run = self.st.deps[did]['packages']
-        if key in taken or key not in run:
+        if key in taken:
             return []
-        cur = run[key][1]
-        gone = self.st.yanked.get(key, ())
-        return [(vs, vt) for vt, vs in self.st.rel_sorted.get(key, ()) if vt > cur and vt not in gone]
+        r = self.nc.get((did, key))
+        if r is None:
+            run = self.st.deps[did]['packages']
+            if key not in run:
+                r = ()
+            else:
+                cur = run[key][1]
+                gone = self.st.yanked.get(key, ())
+                r = [(vs, vt) for vt, vs in self.st.rel_sorted.get(key, ()) if vt > cur and vt not in gone]
+            self.nc[(did, key)] = r
+        return r
 
     def extra_cost(self, chosen):
         groups, plain = set(), 0
@@ -92,7 +101,7 @@ class Ctx:
         """Yield sets of upgrades ({key: (text, order)}) of `did` that start with `root`
         ({key: (text, order)}), repair every requirement they break and fit the slots left."""
         plan_moves = self.chosen.get(did, {})
-        seen = set()
+        seen = self.fail.setdefault(did, set()) if exact and max_size == 99 else set()
         out = []
         nodes = [0]
         room = self.left()
@@ -168,6 +177,7 @@ def make_plan(st, day, slots):
 
 def commit(ctx, did, sol):
     cur = ctx.chosen.setdefault(did, {})
+    ctx.fail.clear()
     cur.update(sol)
     for k, (vs, vt) in sol.items():
         ctx.selected.add(item(did, k, vt))
@@ -201,7 +211,7 @@ def smart_plan(st, ctx, cands):
     sig_pairs = {}       # signature (frozenset of items) -> {pair: (net, solution)}
     pair_sigs = {}
     by_item = {}
-    for (did, key), (opens, vers) in cands.items():
+    for (did, key), (opens, vers) in sorted(cands.items(), key=lambda kv: -info(kv[0][0], kv[0][1])[2]):
         scale = st.next_gap(did, day) ** GAP if GAP else 1.0
         mends = 0
         for vt, vs in reversed(vers):

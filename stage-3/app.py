@@ -254,10 +254,15 @@ class State:
                 'via': self.via_map(self.deps[did]['packages'], self.deps[did]['viah'])[a['package']]}
 
     def past_rows(self, as_of, team=None, did=None, eco=None):
-        """Exposure rows (sorted by deployment, advisory) open at the end of `as_of`, with
-        the weight inputs: [(did, aid, opened, fix_by, row)]."""
+        """Exposures open at the end of `as_of`, sorted by deployment then advisory, as tuples
+        (did, aid, criticality, fix_by, exploited, opened, version, via)."""
+        ck = ('past', as_of, team, did, eco)
+        hit = self.cache.get(ck)
+        if hit is not None:
+            return hit
         out = []
-        for d in ([did] if did is not None else sorted(self.deps)):
+        advs = self.advs
+        for d in ([did] if did is not None else sorted(self.eps)):
             if team is not None and self.deps[d]['team_id'] != team:
                 continue
             em = self.eps.get(d)
@@ -267,25 +272,32 @@ class State:
             pk = ent[4]
             via = None
             for aid in sorted(em):
+                eps = em[aid]
                 opened = None
-                for o, c in reversed(em[aid]):
+                for i in range(len(eps) - 1, -1, -1):
+                    o, c = eps[i]
                     if o <= as_of and (c is None or c > as_of):
                         opened = o
                         break
                 if opened is None:
                     continue
-                a = self.advs[aid]
-                if eco is not None and a['package'][0] != eco:
+                a = advs[aid]
+                key = a['package']
+                if eco is not None and key[0] != eco:
                     continue
                 if via is None:
                     via = self.via_map(pk, ent[5])
-                fb = opened + fixdays(a['severity'])
-                ex = a['exploited_day'] is not None and a['exploited_day'] <= as_of
-                out.append((d, aid, ent[1], fb, ex, {
-                    'deployment_id': d, 'advisory_id': aid, 'ecosystem': a['package'][0],
-                    'package': a['package'][1], 'version': pk[a['package']][0], 'opened_day': opened,
-                    'fix_by': fb, 'exploited': ex, 'overdue': as_of > fb, 'via': via[a['package']]}))
+                ed = a['exploited_day']
+                out.append((d, aid, ent[1], opened + fixdays(a['severity']), ed is not None and ed <= as_of,
+                            opened, pk[key][0], via[key]))
+        self.cache[ck] = out
         return out
+
+    def past_row(self, r, as_of):
+        a = self.advs[r[1]]
+        return {'deployment_id': r[0], 'advisory_id': r[1], 'ecosystem': a['package'][0],
+                'package': a['package'][1], 'version': r[6], 'opened_day': r[5],
+                'fix_by': r[3], 'exploited': r[4], 'overdue': as_of > r[3], 'via': r[7]}
 
     def weight(self, did, aid, d, fix_by):
         a = self.advs[aid]
@@ -962,7 +974,7 @@ class Service:
 
     def _summary_at(self, st, a):
         n = od = ex = risk = 0
-        for did, aid, crit, fb, e, row in st.past_rows(a):
+        for did, aid, crit, fb, e, _, _, _ in st.past_rows(a):
             n += 1
             w = crit * st.advs[aid]['severity']
             if e:
@@ -1020,10 +1032,9 @@ class Service:
         as_of = self.as_of_arg(st, q)
         if as_of is not None:
             rows = st.past_rows(as_of, team, did, eco)
-            keys = [(r[0], r[1]) for r in rows]
-            i = bisect.bisect_right(keys, after) if after is not None else 0
+            i = bisect.bisect_right(rows, (after[0], after[1], float('inf'))) if after is not None else 0
             sl = rows[i:i + limit + 1]
-            return 200, {'exposures': [r[5] for r in sl[:limit]], 'has_more': len(sl) > limit}
+            return 200, {'exposures': [st.past_row(r, as_of) for r in sl[:limit]], 'has_more': len(sl) > limit}
         if did is not None:
             allk = sorted((did, a) for a in st.exp_by_dep.get(did, ()))
         else:
