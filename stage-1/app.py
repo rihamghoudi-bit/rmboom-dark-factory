@@ -6,6 +6,7 @@ PKG_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
 ID_RE = re.compile(r'[A-Za-z0-9_.:-]{1,64}')
 VER_RE = re.compile(r'(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})')
 POLICY = os.environ.get('POLICY', '')
+VARIANT = os.environ.get('VARIANT', 'look')
 
 
 class Err(Exception):
@@ -175,6 +176,19 @@ class State:
                 cur.add(aid)
                 self.exps[(did, aid)] = {'opened': day, 'fix_by': day + fixdays(self.advs[aid]['severity'])}
 
+    def rweight(self, did, aid, d, fix_by):
+        a = self.advs[aid]
+        w = self.deps[did]['criticality'] * a['severity']
+        if a['exploited_day'] is not None and a['exploited_day'] <= d:
+            w *= 10
+        else:
+            w *= 1 + 9 * a['likelihood'] / 1000.0 * 0.5
+        if d > fix_by:
+            w *= 5
+        elif d + 7 > fix_by:
+            w *= 3
+        return w
+
     def contain_map(self, pkg):
         m = self.contain.get(pkg)
         if m is None:
@@ -217,7 +231,10 @@ class State:
                     if POLICY == 'start':
                         best = (0, vs, closed, vt)
                         break
-                    cw = sum(self.weight(did, a, day, self.exps[(did, a)]['fix_by']) for a in closed)
+                    if VARIANT == 'look':
+                        cw = sum(self.rweight(did, a, day, self.exps[(did, a)]['fix_by']) for a in closed)
+                    else:
+                        cw = sum(self.weight(did, a, day, self.exps[(did, a)]['fix_by']) for a in closed)
                     newly = 0
                     for a in cont:
                         if a not in openset:
