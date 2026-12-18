@@ -101,6 +101,7 @@ class State:
         self.highest = 0
         self.idem = {}
         self.sorted_keys = None
+        self.cache = {}
         self.contain = {}   # pkg -> {vstr: frozenset(aids)}
         if reset:
             for t in reset['teams']:
@@ -319,6 +320,16 @@ class Store:
             os.close(self.fd)
         self.fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
 
+    def write_batch(self, data):
+        import time
+        t0 = time.time()
+        while data:
+            n = os.write(self.fd, data)
+            data = data[n:]
+        os.fdatasync(self.fd)
+        if time.time() - t0 > 0.2 and os.environ.get('SLOWLOG'):
+            print('SLOW fdatasync', round(time.time() - t0, 3), file=sys.stderr, flush=True)
+
     def append(self, entry):
         import time
         t0 = time.time()
@@ -382,6 +393,12 @@ def validate_reset(b):
 class Service:
     def __init__(self):
         self.lock = threading.Lock()
+        self.replay_result = None
+        self.cv = threading.Condition()
+        self.iolock = threading.Lock()
+        self.pending = []
+        self.seq = 0
+        self.durable = 0
         self.store = Store(os.environ.get('DATA_DIR', '/data'))
         reset, entries = self.store.load()
         self.entries = entries
@@ -392,17 +409,55 @@ class Service:
         self.replaying = False
         if self.store.fd is None:
             self.store.rewrite(None, [])
+        threading.Thread(target=self.committer, daemon=True).start()
+
+    def committer(self):
+        while True:
+            with self.cv:
+                while not self.pending:
+                    self.cv.wait()
+                batch, self.pending = self.pending, []
+                upto = self.seq
+            with self.iolock:
+                self.store.write_batch(b''.join(batch))
+            with self.cv:
+                if upto > self.durable:
+                    self.durable = upto
+                self.cv.notify_all()
+
+    def enqueue(self, entry):
+        with self.cv:
+            self.pending.append((json.dumps(entry) + '\n').encode())
+            self.seq += 1
+            self.cv.notify_all()
+
+    def wait_durable(self, need):
+        with self.cv:
+            while self.durable < need:
+                self.cv.wait()
+
+    def discard_pending(self):
+        with self.cv:
+            self.pending = []
+            self.durable = self.seq
+            self.cv.notify_all()
 
     # replay one journal entry on a state, returns status
     def run_entry(self, st, e):
-        res = self.pipeline(st, e['c'], e['m'], e['p'], {}, e['b'], e['k'])
+        self.replay_result = e.get('r')
+        try:
+            res = self.pipeline(st, e['c'], e['m'], e['p'], {}, e['b'], e['k'])
+        finally:
+            self.replay_result = None
         return res[0][0]
 
     def reset(self, body):
         validate_reset(body)
         self.st = State(body)
         self.entries = []
-        self.store.rewrite(body, [])
+        with self.iolock:
+            self.discard_pending()
+            self.store.rewrite(body, [])
 
     def export(self):
         return {'format': 'exposure-export', 'version': 1, 'reset': self.st.reset_body, 'journal': self.entries}
@@ -416,7 +471,7 @@ class Service:
                 validate_reset(doc['reset'])
             st = State(doc['reset'])
             for e in doc['journal']:
-                if not isinstance(e, dict) or set(e) != {'c', 'm', 'p', 'b', 'k', 's'}:
+                if not isinstance(e, dict) or set(e) not in ({'c', 'm', 'p', 'b', 'k', 's'}, {'c', 'm', 'p', 'b', 'k', 's', 'r'}):
                     raise V()
                 if self.run_entry(st, e) != e['s']:
                     raise V()
@@ -426,7 +481,9 @@ class Service:
             raise V('import')
         self.st = st
         self.entries = list(doc['journal'])
-        self.store.rewrite(doc['reset'], self.entries)
+        with self.iolock:
+            self.discard_pending()
+            self.store.rewrite(doc['reset'], self.entries)
 
     # ---- request pipeline (after auth)
     def pipeline(self, st, caller, method, path, query, body, key):
@@ -465,6 +522,7 @@ class Service:
             out = getattr(self, 'h_' + name)(st, caller, ids, nb)
             status, resp = out
             st.highest = nb['day']
+            st.cache = {}
         except Err as e:
             status, resp = e.status, {'error': {'code': e.code, 'message': e.msg}}
         st.idem[rk] = (fp, status, resp)
@@ -631,11 +689,21 @@ class Service:
     def h_plans(self, st, caller, ids, b):
         if b['day'] in st.plans:
             raise Err(409, 'already_planned')
+        rr = self.replay_result
+        if rr is not None:       # replaying a journal entry: the plan was already computed
+            st.plans[b['day']] = True
+            return 201, rr
         ups = st.make_plan(b['day'], b['slots'])
         st.plans[b['day']] = True
         return 201, {'plan': {'day': b['day'], 'slots': b['slots'], 'upgrades': ups}}
 
     def h_summary(self, st, caller, ids, q):
+        c = st.cache.get('summary')
+        if c is None:
+            c = st.cache['summary'] = self._summary(st)
+        return c
+
+    def _summary(self, st):
         d = st.highest
         n = od = ex = risk = 0
         for (did, aid), e in st.exps.items():
@@ -648,6 +716,13 @@ class Service:
         return 200, {'day': d, 'open_exposures': n, 'overdue': od, 'exploited_open': ex, 'risk': risk}
 
     def h_exposures(self, st, caller, ids, q):
+        ck = ('exp', caller if caller.startswith('team:') else 'ops', tuple(sorted(q.items())))
+        c = st.cache.get(ck)
+        if c is None:
+            c = st.cache[ck] = self._exposures(st, caller, ids, q)
+        return c
+
+    def _exposures(self, st, caller, ids, q):
         did = q.get('deployment_id')
         if did is not None:
             if did not in st.deps or (caller.startswith('team:') and st.deps[did]['team_id'] != caller[5:]):
@@ -686,10 +761,17 @@ class Service:
 
     # ---- entry from HTTP
     def handle(self, method, rawpath, headers, raw):
+        if urlparse(rawpath).path == '/health' and method == 'GET':
+            return 200, {'status': 'ok'}
+        res = self._handle(method, rawpath, headers, raw)
+        with self.cv:
+            need = self.seq
+        self.wait_durable(need)   # nothing is answered before everything it could reflect is on disk
+        return res
+
+    def _handle(self, method, rawpath, headers, raw):
         u = urlparse(rawpath)
         path = u.path
-        if path == '/health' and method == 'GET':
-            return 200, {'status': 'ok'}
         try:
             if path.startswith('/_test/'):
                 with self.lock:
@@ -737,7 +819,9 @@ class Service:
                     (status, resp), journal = self.pipeline(st, caller, method, path, query, body, key)
                     if journal:
                         e = {'c': caller, 'm': method, 'p': path, 'b': body, 'k': key, 's': status}
-                        self.store.append(e)
+                        if path == '/plans' and status == 201:
+                            e['r'] = resp
+                        self.enqueue(e)
                         self.entries.append(e)
                     return status, resp
                 (status, resp), _ = self.pipeline(st, caller, method, path, query, body, key)
