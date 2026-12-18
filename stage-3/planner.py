@@ -1,0 +1,356 @@
+"""The day's patch plan (stage 3): upgrades of one deployment must leave every requirement of an
+upgraded package, and every requirement on an upgraded package, holding; rule 4 is exact over
+sets of upgrades of one deployment."""
+import heapq
+import os
+import time
+
+POLICY = os.environ.get('POLICY', '')
+VARIANT = os.environ.get('VARIANT', 'look')
+NEWLY_W = float(os.environ.get('NEWLY_W', '1'))
+GAP = float(os.environ.get('GAP', '0.5'))
+BUDGET = float(os.environ.get('PLAN_BUDGET', '0.55'))      # seconds a plan may take
+INF = float('inf')
+
+
+def holds(vt, lo, hi):
+    return vt is not None and (lo is None or vt >= lo) and (hi is None or vt < hi)
+
+
+def item(did, k, vt):
+    """The slot an upgrade takes: non-plain upgrades of one package to one version share one."""
+    return ('g', k, vt) if k[0] != 'plain' else ('p', k, did, vt)
+
+
+class Ctx:
+    def __init__(self, st, day, slots):
+        self.st, self.day, self.slots = st, day, slots
+        self.chosen = {}          # did -> {key: (text, order)}
+        self.selected = set()     # slot items taken by the plan
+        self.rq = {}
+        self.t0 = time.time()
+
+    def late(self):
+        return time.time() - self.t0 > BUDGET
+
+    def left(self):
+        return self.slots - len(self.selected)
+
+    def requirers(self, did, k):
+        m = self.rq.get(did)
+        if m is None:
+            m = self.rq[did] = {}
+            reqs = self.st.reqs
+            for h, (hvs, hvt) in self.st.deps[did]['packages'].items():
+                for (r, lo, hi) in reqs.get((h, hvt), ()):
+                    m.setdefault(r, []).append((h, lo, hi))
+        return m.get(k, ())
+
+    def broken(self, did, moves):
+        """First requirement left broken by `moves` ({key: (text, order)}) on this deployment, as
+        (holder, required key, lo, hi), or None."""
+        run = self.st.deps[did]['packages']
+        reqs = self.st.reqs
+
+        def post(k):
+            m = moves.get(k)
+            if m is not None:
+                return m[1]
+            r = run.get(k)
+            return r[1] if r else None
+        for k, (vs, vt) in moves.items():
+            for (r, lo, hi) in reqs.get((k, vt), ()):
+                if not holds(post(r), lo, hi):
+                    return (k, r, lo, hi)
+            for (h, lo, hi) in self.requirers(did, k):
+                if h not in moves and not holds(vt, lo, hi):
+                    return (h, k, lo, hi)
+        return None
+
+    def newer(self, did, key, taken):
+        run = self.st.deps[did]['packages']
+        if key in taken or key not in run:
+            return []
+        cur = run[key][1]
+        gone = self.st.yanked.get(key, ())
+        return [(vs, vt) for vt, vs in self.st.rel_sorted.get(key, ()) if vt > cur and vt not in gone]
+
+    def extra_cost(self, chosen):
+        groups, plain = set(), 0
+        for k, (vs, vt) in chosen.items():
+            if k[0] == 'plain':
+                plain += 1
+            else:
+                it = ('g', k, vt)
+                if it not in self.selected:
+                    groups.add(it)
+        return len(groups) + plain
+
+    # ---- exact search (rule 4), and a bounded enumeration for choosing among solutions
+    def solutions(self, did, root, exact, limit=1, max_size=99):
+        """Yield sets of upgrades ({key: (text, order)}) of `did` that start with `root`
+        ({key: (text, order)}), repair every requirement they break and fit the slots left."""
+        plan_moves = self.chosen.get(did, {})
+        seen = set()
+        out = []
+        nodes = [0]
+        room = self.left()
+
+        def search(chosen):
+            if len(out) >= limit or nodes[0] > (4000 if exact else 150) or self.late():
+                return
+            sig = frozenset((k, v[1]) for k, v in chosen.items())
+            if sig in seen:
+                return
+            seen.add(sig)
+            nodes[0] += 1
+            if self.extra_cost(chosen) > room:
+                return
+            moves = {**plan_moves, **chosen}
+            p = self.broken(did, moves)
+            if p is None:
+                out.append(dict(chosen))
+                return
+            if len(chosen) >= max_size or (not exact and len(chosen) >= 4):
+                return
+            h, r, lo, hi = p
+            taken = set(plan_moves) | set(chosen)
+            opts = []
+            rn = [(vs, vt) for vs, vt in self.newer(did, r, taken) if holds(vt, lo, hi)]
+            hn = self.newer(did, h, taken)
+            if not exact:
+                rn = rn[-2:] + rn[:1]
+                post_r = moves.get(r, (None, None))[1]
+                if post_r is None:
+                    post_r = self.st.deps[did]['packages'].get(r, (None, None))[1]
+                ok = []
+                for vs, vt in hn:
+                    bad = False
+                    for (r2, lo2, hi2) in self.st.reqs.get((h, vt), ()):
+                        if r2 == r and not holds(post_r, lo2, hi2):
+                            bad = True
+                    if not bad:
+                        ok.append((vs, vt))
+                hn = ok[-2:] + ok[:1]
+            for vs, vt in reversed(rn):
+                opts.append((r, vs, vt))
+            for vs, vt in reversed(hn):
+                opts.append((h, vs, vt))
+            for k, vs, vt in opts:
+                if k in chosen:
+                    continue
+                search({**chosen, k: (vs, vt)})
+                if len(out) >= limit:
+                    return
+        search(dict(root))
+        return out
+
+
+def make_plan(st, day, slots):
+    if slots == 0:
+        return []
+    cands = st.candidates(day)
+    if not cands:
+        return []
+    ctx = Ctx(st, day, slots)
+    if POLICY == 'start':
+        start_plan(st, ctx, cands)
+    else:
+        smart_plan(st, ctx, cands)
+    ups = []
+    for did in sorted(ctx.chosen):
+        for k in sorted(ctx.chosen[did]):
+            ups.append({'deployment_id': did, 'ecosystem': k[0], 'package': k[1],
+                        'version': ctx.chosen[did][k][0]})
+    return ups
+
+
+def commit(ctx, did, sol):
+    cur = ctx.chosen.setdefault(did, {})
+    cur.update(sol)
+    for k, (vs, vt) in sol.items():
+        ctx.selected.add(item(did, k, vt))
+
+
+def smart_plan(st, ctx, cands):
+    day = ctx.day
+    base = st.day_base(day)
+    wf = st.rweight if VARIANT == 'look' else st.weight
+    pinfo = {}
+
+    def info(did, k):
+        r = pinfo.get((did, k))
+        if r is None:
+            opens = [a for a in st.exp_by_dep.get(did, ()) if st.advs[a]['package'] == k]
+            wr = {a: wf(did, a, day, st.exps[(did, a)]['fix_by']) for a in opens}
+            r = pinfo[(did, k)] = (set(opens), wr, sum(wr.values()))
+        return r
+
+    def net_move(did, k, vt):
+        openset, wr, wtot = info(did, k)
+        cm = st.contain_map(k).get(vt, ())
+        iw = newly = 0
+        for a in cm:
+            if a in openset:
+                iw += wr[a]
+            else:
+                newly += base[a]
+        return (wtot - iw) - NEWLY_W * st.deps[did]['criticality'] * newly
+
+    sig_pairs = {}       # signature (frozenset of items) -> {pair: (net, solution)}
+    pair_sigs = {}
+    by_item = {}
+    for (did, key), (opens, vers) in cands.items():
+        scale = st.next_gap(did, day) ** GAP if GAP else 1.0
+        for vt, vs in vers:
+            root = {key: (vs, vt)}
+            if ctx.broken(did, root) is None:
+                sols = [root]
+            else:
+                sols = ctx.solutions(did, root, False, limit=2)
+            for sol in sols:
+                net = sum(net_move(did, k, v[1]) for k, v in sol.items()) * scale
+                S = frozenset(item(did, k, v[1]) for k, v in sol.items())
+                sig_pairs.setdefault(S, {})[(did, key)] = (net, sol)
+                pair_sigs.setdefault((did, key), []).append(S)
+    for S in sig_pairs:
+        for it in S:
+            by_item.setdefault(it, set()).add(S)
+    pending = set(pair_sigs)
+    heap = []
+    stamp = {}
+
+    def refresh(S):
+        mem = sig_pairs[S]
+        val = 0.0
+        n = 0
+        for p, (net, _) in mem.items():
+            if p in pending:
+                val += net
+                n += 1
+        stamp[S] = stamp.get(S, 0) + 1
+        if not n:
+            return
+        mc = len(S - ctx.selected)
+        if mc == 0:
+            pr = INF if val >= 0 else -1e18 + val
+        else:
+            pr = val / mc
+        heapq.heappush(heap, (-pr, -val, sorted(map(str, S)), stamp[S], S))
+
+    for S in sig_pairs:
+        refresh(S)
+
+    def finish(pair):
+        pending.discard(pair)
+        for S2 in pair_sigs.get(pair, ()):
+            refresh(S2)
+
+    while heap and not ctx.late():
+        negpr, negval, _, stp, S = heapq.heappop(heap)
+        if stp != stamp[S]:
+            continue
+        mc = len(S - ctx.selected)
+        left = ctx.left()
+        val = -negval
+        if mc > left or (mc == 0 and val < 0 and left <= 0):
+            continue
+        members = sorted(((net, p, sol) for p, (net, sol) in sig_pairs[S].items() if p in pending),
+                         key=lambda x: (-x[0], x[1]))
+        applied = 0
+        for nonneg in (True, False):
+            if not nonneg and applied:
+                break
+            for net, p, sol in members:
+                if p not in pending or (nonneg and net < 0):
+                    continue
+                did = p[0]
+                if len(S - ctx.selected) > ctx.left():
+                    break
+                cur = ctx.chosen.get(did, {})
+                if any(k in cur and cur[k][1] != v[1] for k, v in sol.items()) or \
+                        ctx.broken(did, {**cur, **sol}) is not None:
+                    sig_pairs[S].pop(p, None)
+                    continue
+                before = set(ctx.selected)
+                commit(ctx, did, sol)
+                applied += 1
+                for k in sol:
+                    finish((did, k))
+                for it in ctx.selected - before:
+                    for S2 in by_item.get(it, ()):
+                        if S2 is not S:
+                            refresh(S2)
+        if applied:
+            refresh(S)
+    # rule 4: whatever still fits, over sets of upgrades of one deployment
+    exact_fill(st, ctx, cands, net_move)
+
+
+def exact_fill(st, ctx, cands, net_move):
+    day = ctx.day
+    changed = True
+    while changed and ctx.left() > 0 and not ctx.late():
+        changed = False
+        order = sorted(cands, key=lambda p: p)
+        for (did, key) in order:
+            if ctx.left() <= 0 or ctx.late():
+                break
+            if key in ctx.chosen.get(did, {}):
+                continue
+            vers = sorted(cands[(did, key)][1], key=lambda x: -net_move(did, key, x[0]))
+            for vt, vs in vers:
+                sols = ctx.solutions(did, {key: (vs, vt)}, True, limit=1)
+                if sols:
+                    commit(ctx, did, sols[0])
+                    changed = True
+                    break
+
+
+def start_plan(st, ctx, cands):
+    """The stage-3 starting policy (spec "A starting policy"), for measurement."""
+    day = ctx.day
+    rows = []
+    for (did, key), (opens, vers) in cands.items():
+        for a in opens:
+            rows.append((-st.weight(did, a, day, st.exps[(did, a)]['fix_by']), did, a, key))
+    rows.sort()
+    while not ctx.late():
+        added = False
+        for _, did, a, key in rows:
+            if key in ctx.chosen.get(did, {}):
+                continue
+            ranges = st.advs[a]['ranges']
+            for vt, vs in cands[(did, key)][1]:
+                if any((lo is None or vt >= lo) and (hi is None or vt < hi) for lo, hi in ranges):
+                    continue
+                sol = {key: (vs, vt)}
+                if ctx.extra_cost(sol) > ctx.left():
+                    continue
+                if ctx.broken(did, {**ctx.chosen.get(did, {}), **sol}) is not None:
+                    continue
+                commit(ctx, did, sol)
+                added = True
+                break
+        if added:
+            continue
+        done = False
+        for _, did, a, key in rows:
+            if key in ctx.chosen.get(did, {}):
+                continue
+            ranges = st.advs[a]['ranges']
+            for size in range(1, 6):
+                for vt, vs in cands[(did, key)][1]:
+                    if any((lo is None or vt >= lo) and (hi is None or vt < hi) for lo, hi in ranges):
+                        continue
+                    sols = ctx.solutions(did, {key: (vs, vt)}, True, limit=1, max_size=size)
+                    if sols:
+                        commit(ctx, did, sols[0])
+                        done = True
+                        break
+                if done:
+                    break
+            if done:
+                break
+        if not done:
+            break
