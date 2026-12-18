@@ -10,6 +10,9 @@ ID_RE = re.compile(r'[A-Za-z0-9_.:-]{1,64}')
 VER_RE = re.compile(r'(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})')
 POLICY = os.environ.get('POLICY', '')
 VARIANT = os.environ.get('VARIANT', 'look')
+NEWLY_W = float(os.environ.get('NEWLY_W', '1'))
+LIKE_W = float(os.environ.get('LIKE_W', '0.5'))
+URGENT = float(os.environ.get('URGENT', '3'))
 
 
 class RawJson:
@@ -221,11 +224,11 @@ class State:
         if a['exploited_day'] is not None and a['exploited_day'] <= d:
             w *= 10
         else:
-            w *= 1 + 9 * a['likelihood'] / 1000.0 * 0.5
+            w *= 1 + 9 * a['likelihood'] / 1000.0 * LIKE_W
         if d > fix_by:
             w *= 5
         elif d + 7 > fix_by:
-            w *= 3
+            w *= URGENT
         return w
 
     def day_base(self, day):
@@ -312,7 +315,7 @@ class State:
                         iw += wr[a]
                     else:
                         newly += base[a]
-                lst.append((vt, vs, (wtot - iw) - crit * newly))
+                lst.append((vt, vs, (wtot - iw) - NEWLY_W * crit * newly))
             contrib[(did, key)] = lst
         # slot units: a non-plain package shares a slot per version; a plain upgrade has its own
         units = {}
