@@ -13,6 +13,7 @@ VARIANT = os.environ.get('VARIANT', 'look')
 NEWLY_W = float(os.environ.get('NEWLY_W', '1'))
 LIKE_W = float(os.environ.get('LIKE_W', '0.5'))
 URGENT = float(os.environ.get('URGENT', '3'))
+GAP = float(os.environ.get('GAP', '0.5'))
 
 
 class RawJson:
@@ -256,6 +257,15 @@ class State:
                 return True
         return False
 
+    def next_gap(self, did, day):
+        """Days from `day` to the deployment's next unfrozen window day (capped at 14)."""
+        wins = self.deps[did]['windows']
+        for k in range(1, 15):
+            d2 = day + k
+            if d2 % 7 in wins and not self.frozen(did, d2):
+                return k
+        return 14
+
     def candidates(self, day):
         """{(did, key): (cur_order, [(order, text, closed_ids)])} for every deployment the plan may
         touch today: in its windows, not frozen, running a package with an open exposure that
@@ -304,6 +314,7 @@ class State:
             crit = d['criticality']
             wr = {a: wf(did, a, day, self.exps[(did, a)]['fix_by']) for a in opens}
             wtot = sum(wr.values())
+            scale = self.next_gap(did, day) ** GAP if GAP else 1.0
             openset = set(opens)
             cmap = self.contain_map(key)
             lst = []
@@ -315,7 +326,7 @@ class State:
                         iw += wr[a]
                     else:
                         newly += base[a]
-                lst.append((vt, vs, (wtot - iw) - NEWLY_W * crit * newly))
+                lst.append((vt, vs, ((wtot - iw) - NEWLY_W * crit * newly) * scale))
             contrib[(did, key)] = lst
         # slot units: a non-plain package shares a slot per version; a plain upgrade has its own
         units = {}
