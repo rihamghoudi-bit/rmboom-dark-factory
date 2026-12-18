@@ -129,7 +129,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
    var sc=el('div');sc.appendChild(el('span','lbl','State'));sc.appendChild(b);r.appendChild(sc);
    rows.appendChild(r)});
   emptyEl.hidden=list.length>0;
-  shown.textContent=list.length?('Showing '+list.length+' of '+summary.open_exposures+(ecoEl.value?' (all ecosystems)':'')+' · by deployment, then advisory'):'First 50 by deployment, then advisory';
+  shown.textContent=list.length?('Showing '+list.length+(ecoEl.value?'':' of '+summary.open_exposures)+(ecoEl.value?' in '+ecoEl.value:'')+' · by deployment, then advisory'):'First 50 by deployment, then advisory';
   fleet.hidden=false;loaded=true;
  }
  function load(tok,keepFleet){
