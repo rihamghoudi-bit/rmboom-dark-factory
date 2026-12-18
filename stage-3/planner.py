@@ -9,7 +9,8 @@ POLICY = os.environ.get('POLICY', '')
 VARIANT = os.environ.get('VARIANT', 'look')
 NEWLY_W = float(os.environ.get('NEWLY_W', '1'))
 GAP = float(os.environ.get('GAP', '0.5'))
-BUDGET = float(os.environ.get('PLAN_BUDGET', '0.55'))      # seconds a plan may take
+BUDGET = float(os.environ.get('PLAN_BUDGET', '0.5'))      # seconds a plan may take
+SOFT = float(os.environ.get('PLAN_SOFT', '0.25'))   # seconds after which no more bundle options are searched
 INF = float('inf')
 
 
@@ -202,11 +203,15 @@ def smart_plan(st, ctx, cands):
     by_item = {}
     for (did, key), (opens, vers) in cands.items():
         scale = st.next_gap(did, day) ** GAP if GAP else 1.0
-        for vt, vs in vers:
+        mends = 0
+        for vt, vs in reversed(vers):
             root = {key: (vs, vt)}
             if ctx.broken(did, root) is None:
                 sols = [root]
+            elif mends >= 3 or time.time() - ctx.t0 > SOFT:
+                continue
             else:
+                mends += 1
                 sols = ctx.solutions(did, root, False, limit=2)
             for sol in sols:
                 net = sum(net_move(did, k, v[1]) for k, v in sol.items()) * scale
@@ -216,6 +221,7 @@ def smart_plan(st, ctx, cands):
     for S in sig_pairs:
         for it in S:
             by_item.setdefault(it, set()).add(S)
+    ctx.t_opts = time.time() - ctx.t0
     pending = set(pair_sigs)
     heap = []
     stamp = {}
@@ -283,8 +289,12 @@ def smart_plan(st, ctx, cands):
                             refresh(S2)
         if applied:
             refresh(S)
+    ctx.t_greedy = time.time() - ctx.t0
     # rule 4: whatever still fits, over sets of upgrades of one deployment
     exact_fill(st, ctx, cands, net_move)
+    if os.environ.get('PLAN_DEBUG'):
+        import sys
+        print('PLAN', day, 'slots', ctx.slots, 'pairs', len(cands), 'opts %.3f greedy %.3f total %.3f' % (ctx.t_opts, ctx.t_greedy, time.time() - ctx.t0), file=sys.stderr, flush=True)
 
 
 def exact_fill(st, ctx, cands, net_move):
