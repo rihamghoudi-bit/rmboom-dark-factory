@@ -101,6 +101,7 @@ class State:
         self.highest = 0
         self.idem = {}
         self.sorted_keys = None
+        self._base = {}
         self.cache = {}
         self.contain = {}   # pkg -> {vstr: frozenset(aids)}
         if reset:
@@ -190,6 +191,15 @@ class State:
             w *= 3
         return w
 
+    def day_base(self, day):
+        b = {}
+        for a, av in self.advs.items():
+            w = av['severity']
+            if av['exploited_day'] is not None and av['exploited_day'] <= day:
+                w *= 10
+            b[a] = w
+        return b
+
     def contain_map(self, pkg):
         m = self.contain.get(pkg)
         if m is None:
@@ -205,6 +215,7 @@ class State:
         if slots == 0:
             return []
         cands = []
+        base = self.day_base(day)
         for did in sorted(self.deps):
             d = self.deps[did]
             if day % 7 not in d['windows']:
@@ -222,31 +233,37 @@ class State:
                 cmap = self.contain_map(pkg)
                 openset = set(opens)
                 crit = d['criticality']
-                for vt, vs in self.rel_sorted.get(pkg, ()):
-                    if vt <= cur:
-                        continue
-                    cont = cmap[vs]
-                    closed = [a for a in opens if a not in cont]
-                    if not closed:
-                        continue
-                    if POLICY == 'start':
-                        best = (0, vs, closed, vt)
-                        break
-                    if VARIANT == 'look':
-                        cw = sum(self.rweight(did, a, day, self.exps[(did, a)]['fix_by']) for a in closed)
-                    else:
-                        cw = sum(self.weight(did, a, day, self.exps[(did, a)]['fix_by']) for a in closed)
-                    newly = 0
-                    for a in cont:
-                        if a not in openset:
-                            av = self.advs[a]
-                            w = crit * av['severity']
-                            if av['exploited_day'] is not None and av['exploited_day'] <= day:
-                                w *= 10
-                            newly += w
-                    net = cw - newly
-                    if best is None or net >= best[0]:
-                        best = (net, vs, closed, vt)
+                if POLICY != 'start':
+                    wf = self.rweight if VARIANT == 'look' else self.weight
+                    wr = {a: wf(did, a, day, self.exps[(did, a)]['fix_by']) for a in opens}
+                    wtot = sum(wr.values())
+                    nopen = len(opens)
+                    for vt, vs in self.rel_sorted.get(pkg, ()):
+                        if vt <= cur:
+                            continue
+                        inter = 0
+                        iw = 0
+                        newly = 0
+                        for a in cmap[vs]:
+                            if a in openset:
+                                inter += 1
+                                iw += wr[a]
+                            else:
+                                newly += base[a]
+                        if inter == nopen:
+                            continue
+                        net = (wtot - iw) - crit * newly
+                        if best is None or net >= best[0]:
+                            best = (net, vs, None, vt)
+                else:
+                    for vt, vs in self.rel_sorted.get(pkg, ()):
+                        if vt <= cur:
+                            continue
+                        cont = cmap[vs]
+                        closed = [a for a in opens if a not in cont]
+                        if closed:
+                            best = (0, vs, closed, vt)
+                            break
                 if best:
                     if POLICY == 'start':
                         key = -max(self.weight(did, a, day, self.exps[(did, a)]['fix_by']) for a in best[2])
