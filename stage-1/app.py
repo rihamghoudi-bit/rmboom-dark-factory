@@ -344,7 +344,7 @@ def validate_reset(b):
     tids = set()
     for t in b['teams']:
         exact(t, ['team_id', 'token'])
-        if not isinstance(t['team_id'], str) or not t['team_id'] or t['team_id'] in tids:
+        if not isinstance(t['team_id'], str) or not ID_RE.fullmatch(t['team_id']) or t['team_id'] in tids:
             raise V('team_id')
         tids.add(t['team_id'])
         tk(t['token'])
@@ -353,7 +353,7 @@ def validate_reset(b):
     dids = set()
     for d in b['deployments']:
         exact(d, ['deployment_id', 'team_id', 'criticality', 'windows'])
-        if not isinstance(d['deployment_id'], str) or not d['deployment_id'] or d['deployment_id'] in dids:
+        if not isinstance(d['deployment_id'], str) or not ID_RE.fullmatch(d['deployment_id']) or d['deployment_id'] in dids:
             raise V('deployment_id')
         dids.add(d['deployment_id'])
         if d['team_id'] not in tids if isinstance(d['team_id'], str) else True:
@@ -379,7 +379,7 @@ class Service:
     # replay one journal entry on a state, returns status
     def run_entry(self, st, e):
         res = self.pipeline(st, e['c'], e['m'], e['p'], {}, e['b'], e['k'])
-        return res[0]
+        return res[0][0]
 
     def reset(self, body):
         validate_reset(body)
