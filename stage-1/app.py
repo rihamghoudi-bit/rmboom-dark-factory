@@ -1,0 +1,773 @@
+import json, os, re, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+PKG_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
+ID_RE = re.compile(r'[A-Za-z0-9_.:-]{1,64}')
+VER_RE = re.compile(r'(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})')
+POLICY = os.environ.get('POLICY', '')
+
+
+class Err(Exception):
+    def __init__(self, status, code, msg=''):
+        self.status, self.code, self.msg = status, code, msg or code
+
+
+def V(msg='invalid'):
+    return Err(422, 'validation_failed', msg)
+
+
+def isint(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def parse_ver(s):
+    if not isinstance(s, str):
+        raise V('version')
+    m = VER_RE.fullmatch(s)
+    if not m:
+        raise V('version')
+    return tuple(int(g) for g in m.groups())
+
+
+def vstr_pkg(s):
+    if not isinstance(s, str) or not PKG_RE.fullmatch(s):
+        raise V('package')
+    return s
+
+
+def vid(s):
+    if not isinstance(s, str) or not ID_RE.fullmatch(s):
+        raise V('id')
+    return s
+
+
+def vday(x):
+    if not isint(x) or x < 0:
+        raise V('day')
+    return x
+
+
+def exact(body, required, optional=()):
+    if not isinstance(body, dict):
+        raise V('body')
+    for k in body:
+        if k not in required and k not in optional:
+            raise V('unknown field ' + str(k))
+    for k in required:
+        if k not in body:
+            raise V('missing ' + k)
+
+
+def vwindows(w):
+    if not isinstance(w, list) or not w or any(not isint(x) or not 0 <= x <= 6 for x in w) or len(set(w)) != len(w):
+        raise V('windows')
+    return list(w)
+
+
+def vcrit(c):
+    if not isint(c) or not 1 <= c <= 5:
+        raise V('criticality')
+    return c
+
+
+def in_ranges(rngs, v):
+    for lo, hi in rngs:
+        if (lo is None or v >= lo) and (hi is None or v < hi):
+            return True
+    return False
+
+
+def fixdays(sev):
+    return 7 if sev >= 90 else 30 if sev >= 70 else 90 if sev >= 40 else 180
+
+
+class State:
+    def __init__(self, reset=None):
+        self.reset_body = reset
+        self.teams = {}
+        self.tok = {}        # token -> caller
+        self.tok_of = {}     # caller -> token
+        self.ever = set()
+        self.deps = {}
+        self.releases = {}   # pkg -> {vstr: day}
+        self.rel_sorted = {}  # pkg -> sorted list of (tuple, str)
+        self.advs = {}
+        self.adv_by_pkg = {}
+        self.exps = {}       # (dep, adv) -> dict(opened, fix_by)
+        self.exp_by_dep = {}  # dep -> set of adv ids
+        self.plans = {}
+        self.highest = 0
+        self.idem = {}
+        if reset:
+            for t in reset['teams']:
+                self.teams[t['team_id']] = True
+                self._settok('team:' + t['team_id'], t['token'])
+            self._settok('feed', reset['feed_token'])
+            self._settok('scanner', reset['scanner_token'])
+            self._settok('ops', reset['ops_token'])
+            for d in reset['deployments']:
+                self.deps[d['deployment_id']] = dict(team_id=d['team_id'], criticality=d['criticality'],
+                                                     windows=list(d['windows']), packages={}, last_scan_day=None)
+
+    def _settok(self, caller, token):
+        old = self.tok_of.get(caller)
+        if old is not None:
+            self.tok.pop(old, None)
+        self.tok[token] = caller
+        self.tok_of[caller] = token
+        self.ever.add(token)
+
+    # ---- records
+    def dep_rec(self, did):
+        d = self.deps[did]
+        return {'deployment_id': did, 'team_id': d['team_id'], 'criticality': d['criticality'],
+                'windows': list(d['windows']),
+                'packages': [{'package': p, 'version': d['packages'][p]} for p in sorted(d['packages'])],
+                'last_scan_day': d['last_scan_day']}
+
+    def adv_rec(self, aid):
+        a = self.advs[aid]
+        return {'advisory_id': aid, 'package': a['package'], 'ranges': a['ranges_raw'], 'severity': a['severity'],
+                'likelihood': a['likelihood'], 'published_day': a['published_day'], 'exploited_day': a['exploited_day']}
+
+    def exp_rec(self, key):
+        did, aid = key
+        e = self.exps[key]
+        a = self.advs[aid]
+        return {'deployment_id': did, 'advisory_id': aid, 'package': a['package'],
+                'version': self.deps[did]['packages'][a['package']], 'opened_day': e['opened'],
+                'fix_by': e['fix_by'], 'exploited': a['exploited_day'] is not None,
+                'overdue': self.highest > e['fix_by']}
+
+    def weight(self, did, aid, d, fix_by):
+        a = self.advs[aid]
+        w = self.deps[did]['criticality'] * a['severity']
+        if a['exploited_day'] is not None and a['exploited_day'] <= d:
+            w *= 10
+        if d > fix_by:
+            w *= 5
+        return w
+
+    # ---- exposure maintenance
+    def holding(self, did):
+        out = set()
+        pk = self.deps[did]['packages']
+        for p, v in pk.items():
+            vt = parse_ver(v)
+            for aid in self.adv_by_pkg.get(p, ()):
+                if in_ranges(self.advs[aid]['ranges'], vt):
+                    out.add(aid)
+        return out
+
+    def refresh_dep(self, did, day):
+        now = self.holding(did)
+        cur = self.exp_by_dep.setdefault(did, set())
+        for aid in list(cur):
+            if aid not in now:
+                cur.discard(aid)
+                del self.exps[(did, aid)]
+        for aid in now:
+            if aid not in cur:
+                cur.add(aid)
+                self.exps[(did, aid)] = {'opened': day, 'fix_by': day + fixdays(self.advs[aid]['severity'])}
+
+    # ---- planner
+    def make_plan(self, day, slots):
+        if slots == 0:
+            return []
+        cands = []
+        for did in sorted(self.deps):
+            d = self.deps[did]
+            if day % 7 not in d['windows']:
+                continue
+            open_ids = self.exp_by_dep.get(did)
+            if not open_ids:
+                continue
+            bypkg = {}
+            for aid in open_ids:
+                bypkg.setdefault(self.advs[aid]['package'], []).append(aid)
+            for pkg in sorted(bypkg):
+                cur = parse_ver(d['packages'][pkg])
+                opens = bypkg[pkg]
+                best = None
+                for vt, vs in self.rel_sorted.get(pkg, ()):
+                    if vt <= cur:
+                        continue
+                    closed = [a for a in opens if not in_ranges(self.advs[a]['ranges'], vt)]
+                    if not closed:
+                        continue
+                    if POLICY == 'start':
+                        best = (0, vs, closed, vt)
+                        break
+                    cw = sum(self.weight(did, a, day, self.exps[(did, a)]['fix_by']) for a in closed)
+                    newly = 0
+                    for a in self.adv_by_pkg.get(pkg, ()):
+                        if a not in opens and in_ranges(self.advs[a]['ranges'], vt):
+                            av = self.advs[a]
+                            w = d['criticality'] * av['severity']
+                            if av['exploited_day'] is not None and av['exploited_day'] <= day:
+                                w *= 10
+                            newly += w
+                    net = cw - newly
+                    if best is None or net > best[0]:
+                        best = (net, vs, closed, vt)
+                if best:
+                    if POLICY == 'start':
+                        key = -max(self.weight(did, a, day, self.exps[(did, a)]['fix_by']) for a in best[2])
+                    else:
+                        key = -best[0]
+                    cands.append((key, did, pkg, best[1]))
+        cands.sort(key=lambda c: (c[0], c[1], c[2]))
+        return [{'deployment_id': c[1], 'package': c[2], 'version': c[3]} for c in cands[:slots]]
+
+
+# ---------------- persistence
+class Store:
+    def __init__(self, d):
+        try:
+            os.makedirs(d, exist_ok=True)
+            test = os.path.join(d, '.w')
+            open(test, 'w').close()
+        except OSError:
+            d = os.path.join(os.getcwd(), 'data')
+            os.makedirs(d, exist_ok=True)
+        self.dir = d
+        self.path = os.path.join(d, 'journal.log')
+        self.fd = None
+
+    def load(self):
+        if not os.path.exists(self.path):
+            return None, []
+        reset, entries = None, []
+        good = 0
+        with open(self.path, 'rb') as f:
+            data = f.read()
+        pos = 0
+        first = True
+        while pos < len(data):
+            nl = data.find(b'\n', pos)
+            if nl < 0:
+                break
+            try:
+                obj = json.loads(data[pos:nl])
+            except Exception:
+                break
+            if first:
+                reset = obj.get('reset')
+                first = False
+            else:
+                entries.append(obj)
+            pos = nl + 1
+            good = pos
+        if good < len(data):
+            with open(self.path, 'r+b') as f:
+                f.truncate(good)
+                os.fsync(f.fileno())
+        self.fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
+        return reset, entries
+
+    def rewrite(self, reset, entries):
+        tmp = self.path + '.tmp'
+        with open(tmp, 'wb') as f:
+            f.write((json.dumps({'reset': reset}) + '\n').encode())
+            for e in entries:
+                f.write((json.dumps(e) + '\n').encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+        dfd = os.open(self.dir, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        if self.fd is not None:
+            os.close(self.fd)
+        self.fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
+
+    def append(self, entry):
+        os.write(self.fd, (json.dumps(entry) + '\n').encode())
+        os.fsync(self.fd)
+
+
+# ---------------- routes
+ROUTES = [
+    ('POST', re.compile(r'/tokens'), {'ops'}, 'tokens'),
+    ('POST', re.compile(r'/releases'), {'feed'}, 'releases'),
+    ('POST', re.compile(r'/advisories'), {'feed'}, 'advisories'),
+    ('POST', re.compile(r'/advisories/([^/]+)/exploited'), {'feed'}, 'exploited'),
+    ('GET', re.compile(r'/advisories/([^/]+)'), {'ops'}, 'get_adv'),
+    ('POST', re.compile(r'/deployments/([^/]+)/scans'), {'scanner'}, 'scans'),
+    ('POST', re.compile(r'/deployments/([^/]+)/changes'), {'ops'}, 'changes'),
+    ('GET', re.compile(r'/deployments/([^/]+)'), {'ops', 'team'}, 'get_dep'),
+    ('GET', re.compile(r'/exposures'), {'ops', 'team'}, 'exposures'),
+    ('POST', re.compile(r'/plans'), {'ops'}, 'plans'),
+    ('GET', re.compile(r'/summary'), {'ops'}, 'summary'),
+]
+
+
+def canon(x):
+    return json.dumps(x, sort_keys=True, separators=(',', ':'))
+
+
+def validate_reset(b):
+    exact(b, ['teams', 'deployments', 'feed_token', 'scanner_token', 'ops_token'])
+    if not isinstance(b['teams'], list) or not isinstance(b['deployments'], list):
+        raise V()
+    toks = set()
+
+    def tk(t):
+        if not isinstance(t, str) or not t or t in toks:
+            raise V('token')
+        toks.add(t)
+    tids = set()
+    for t in b['teams']:
+        exact(t, ['team_id', 'token'])
+        if not isinstance(t['team_id'], str) or not t['team_id'] or t['team_id'] in tids:
+            raise V('team_id')
+        tids.add(t['team_id'])
+        tk(t['token'])
+    for k in ('feed_token', 'scanner_token', 'ops_token'):
+        tk(b[k])
+    dids = set()
+    for d in b['deployments']:
+        exact(d, ['deployment_id', 'team_id', 'criticality', 'windows'])
+        if not isinstance(d['deployment_id'], str) or not d['deployment_id'] or d['deployment_id'] in dids:
+            raise V('deployment_id')
+        dids.add(d['deployment_id'])
+        if d['team_id'] not in tids if isinstance(d['team_id'], str) else True:
+            raise V('team_id')
+        vcrit(d['criticality'])
+        vwindows(d['windows'])
+
+
+class Service:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.store = Store(os.environ.get('DATA_DIR', '/data'))
+        reset, entries = self.store.load()
+        self.entries = entries
+        self.st = State(reset)
+        self.replaying = True
+        for e in entries:
+            self.run_entry(self.st, e)
+        self.replaying = False
+        if self.store.fd is None:
+            self.store.rewrite(None, [])
+
+    # replay one journal entry on a state, returns status
+    def run_entry(self, st, e):
+        res = self.pipeline(st, e['c'], e['m'], e['p'], {}, e['b'], e['k'])
+        return res[0]
+
+    def reset(self, body):
+        validate_reset(body)
+        self.st = State(body)
+        self.entries = []
+        self.store.rewrite(body, [])
+
+    def export(self):
+        return {'format': 'exposure-export', 'version': 1, 'reset': self.st.reset_body, 'journal': self.entries}
+
+    def do_import(self, doc):
+        if not isinstance(doc, dict) or doc.get('format') != 'exposure-export' or doc.get('version') != 1 \
+                or set(doc) != {'format', 'version', 'reset', 'journal'} or not isinstance(doc['journal'], list):
+            raise V('import')
+        try:
+            if doc['reset'] is not None:
+                validate_reset(doc['reset'])
+            st = State(doc['reset'])
+            for e in doc['journal']:
+                if not isinstance(e, dict) or set(e) != {'c', 'm', 'p', 'b', 'k', 's'}:
+                    raise V()
+                if self.run_entry(st, e) != e['s']:
+                    raise V()
+        except Err:
+            raise V('import')
+        except Exception:
+            raise V('import')
+        self.st = st
+        self.entries = list(doc['journal'])
+        self.store.rewrite(doc['reset'], self.entries)
+
+    # ---- request pipeline (after auth)
+    def pipeline(self, st, caller, method, path, query, body, key):
+        """returns (status, payload, journal_flag)"""
+        route = None
+        for m, rx, roles, name in ROUTES:
+            if m == method:
+                mm = rx.fullmatch(path)
+                if mm:
+                    route = (name, mm.groups())
+                    break
+        name, ids = route
+        # path ids
+        if name in ('get_adv', 'exploited'):
+            if ids[0] not in st.advs:
+                raise Err(404, 'not_found')
+        elif name in ('scans', 'changes', 'get_dep'):
+            did = ids[0]
+            if did not in st.deps or (caller.startswith('team:') and st.deps[did]['team_id'] != caller[5:]):
+                raise Err(404, 'not_found')
+        if method == 'GET':
+            return getattr(self, 'h_' + name)(st, caller, ids, query), False
+        # body validation
+        nb = getattr(self, 'v_' + name)(body)
+        # idempotency
+        fp = canon([path, body])
+        rk = (caller, key)
+        if rk in st.idem:
+            p, status, resp = st.idem[rk]
+            if p != fp:
+                raise Err(409, 'idempotency_key_reuse')
+            return (status, resp), False
+        try:
+            if nb['day'] < st.highest:
+                raise Err(409, 'stale_time')
+            out = getattr(self, 'h_' + name)(st, caller, ids, nb)
+            status, resp = out
+            st.highest = nb['day']
+        except Err as e:
+            status, resp = e.status, {'error': {'code': e.code, 'message': e.msg}}
+        st.idem[rk] = (fp, status, resp)
+        return (status, resp), True
+
+    # ---- validators
+    def v_tokens(self, b):
+        if not isinstance(b, dict):
+            raise V()
+        if ('role' in b) == ('team_id' in b):
+            raise V()
+        exact(b, ['token', 'day'], ['role', 'team_id'])
+        vday(b['day'])
+        if not isinstance(b['token'], str) or not b['token']:
+            raise V('token')
+        if 'role' in b and b['role'] not in ('feed', 'scanner'):
+            raise V('role')
+        if 'team_id' in b and not isinstance(b['team_id'], str):
+            raise V('team_id')
+        return b
+
+    def v_releases(self, b):
+        exact(b, ['package', 'version', 'day'])
+        vstr_pkg(b['package'])
+        parse_ver(b['version'])
+        vday(b['day'])
+        return b
+
+    def v_advisories(self, b):
+        exact(b, ['advisory_id', 'package', 'ranges', 'severity', 'likelihood', 'day'])
+        vid(b['advisory_id'])
+        vstr_pkg(b['package'])
+        r = b['ranges']
+        if not isinstance(r, list) or not 1 <= len(r) <= 10:
+            raise V('ranges')
+        for x in r:
+            exact(x, ['introduced', 'fixed'])
+            lo = None if x['introduced'] is None else parse_ver(x['introduced'])
+            hi = None if x['fixed'] is None else parse_ver(x['fixed'])
+            if lo is not None and hi is not None and not lo < hi:
+                raise V('range order')
+        if not isint(b['severity']) or not 0 <= b['severity'] <= 100:
+            raise V('severity')
+        if not isint(b['likelihood']) or not 0 <= b['likelihood'] <= 1000:
+            raise V('likelihood')
+        vday(b['day'])
+        return b
+
+    def v_exploited(self, b):
+        exact(b, ['day'])
+        vday(b['day'])
+        return b
+
+    def v_scans(self, b):
+        exact(b, ['day', 'packages'])
+        vday(b['day'])
+        if not isinstance(b['packages'], list):
+            raise V('packages')
+        seen = set()
+        for p in b['packages']:
+            exact(p, ['package', 'version'])
+            vstr_pkg(p['package'])
+            parse_ver(p['version'])
+            if p['package'] in seen:
+                raise V('duplicate package')
+            seen.add(p['package'])
+        return b
+
+    def v_changes(self, b):
+        exact(b, ['day'], ['criticality', 'windows'])
+        vday(b['day'])
+        if 'criticality' not in b and 'windows' not in b:
+            raise V('nothing to change')
+        if 'criticality' in b:
+            vcrit(b['criticality'])
+        if 'windows' in b:
+            vwindows(b['windows'])
+        return b
+
+    def v_plans(self, b):
+        exact(b, ['day', 'slots'])
+        vday(b['day'])
+        if not isint(b['slots']) or not 0 <= b['slots'] <= 1000:
+            raise V('slots')
+        return b
+
+    # ---- handlers
+    def h_tokens(self, st, caller, ids, b):
+        if 'team_id' in b:
+            if b['team_id'] not in st.teams:
+                raise Err(404, 'not_found')
+            target = 'team:' + b['team_id']
+            out = {'team_id': b['team_id'], 'day': b['day']}
+        else:
+            target = b['role']
+            out = {'role': b['role'], 'day': b['day']}
+        if b['token'] in st.ever:
+            raise Err(409, 'token_taken')
+        st._settok(target, b['token'])
+        return 200, {'token': out}
+
+    def h_releases(self, st, caller, ids, b):
+        p, v = b['package'], b['version']
+        if v in st.releases.get(p, {}):
+            raise Err(409, 'already_released')
+        st.releases.setdefault(p, {})[v] = b['day']
+        lst = st.rel_sorted.setdefault(p, [])
+        lst.append((parse_ver(v), v))
+        lst.sort()
+        return 201, {'release': {'package': p, 'version': v, 'day': b['day']}}
+
+    def h_advisories(self, st, caller, ids, b):
+        aid = b['advisory_id']
+        if aid in st.advs:
+            raise Err(409, 'already_exists')
+        rng = [(None if r['introduced'] is None else parse_ver(r['introduced']),
+                None if r['fixed'] is None else parse_ver(r['fixed'])) for r in b['ranges']]
+        st.advs[aid] = {'package': b['package'], 'ranges': rng, 'ranges_raw': [dict(r) for r in b['ranges']],
+                        'severity': b['severity'], 'likelihood': b['likelihood'],
+                        'published_day': b['day'], 'exploited_day': None}
+        st.adv_by_pkg.setdefault(b['package'], []).append(aid)
+        for did, d in st.deps.items():
+            v = d['packages'].get(b['package'])
+            if v is not None and in_ranges(rng, parse_ver(v)):
+                st.exp_by_dep.setdefault(did, set()).add(aid)
+                st.exps[(did, aid)] = {'opened': b['day'], 'fix_by': b['day'] + fixdays(b['severity'])}
+        return 201, {'advisory': st.adv_rec(aid)}
+
+    def h_exploited(self, st, caller, ids, b):
+        a = st.advs[ids[0]]
+        if a['exploited_day'] is not None:
+            raise Err(409, 'already_exploited')
+        a['exploited_day'] = b['day']
+        return 200, {'advisory': st.adv_rec(ids[0])}
+
+    def h_get_adv(self, st, caller, ids, q):
+        return 200, {'advisory': st.adv_rec(ids[0])}
+
+    def h_scans(self, st, caller, ids, b):
+        did = ids[0]
+        for p in b['packages']:
+            if p['version'] not in st.releases.get(p['package'], {}):
+                raise Err(409, 'unknown_release')
+        d = st.deps[did]
+        d['packages'] = {p['package']: p['version'] for p in b['packages']}
+        d['last_scan_day'] = b['day']
+        st.refresh_dep(did, b['day'])
+        return 200, {'deployment': st.dep_rec(did)}
+
+    def h_changes(self, st, caller, ids, b):
+        d = st.deps[ids[0]]
+        if 'criticality' in b:
+            d['criticality'] = b['criticality']
+        if 'windows' in b:
+            d['windows'] = list(b['windows'])
+        return 200, {'deployment': st.dep_rec(ids[0])}
+
+    def h_get_dep(self, st, caller, ids, q):
+        return 200, {'deployment': st.dep_rec(ids[0])}
+
+    def h_plans(self, st, caller, ids, b):
+        if b['day'] in st.plans:
+            raise Err(409, 'already_planned')
+        ups = st.make_plan(b['day'], b['slots'])
+        st.plans[b['day']] = True
+        return 201, {'plan': {'day': b['day'], 'slots': b['slots'], 'upgrades': ups}}
+
+    def h_summary(self, st, caller, ids, q):
+        d = st.highest
+        n = od = ex = risk = 0
+        for (did, aid), e in st.exps.items():
+            n += 1
+            if d > e['fix_by']:
+                od += 1
+            if st.advs[aid]['exploited_day'] is not None:
+                ex += 1
+            risk += st.weight(did, aid, d, e['fix_by'])
+        return 200, {'day': d, 'open_exposures': n, 'overdue': od, 'exploited_open': ex, 'risk': risk}
+
+    def h_exposures(self, st, caller, ids, q):
+        did = q.get('deployment_id')
+        if did is not None:
+            if did not in st.deps or (caller.startswith('team:') and st.deps[did]['team_id'] != caller[5:]):
+                raise Err(404, 'not_found')
+        limit = 100
+        if 'limit' in q:
+            s = q['limit']
+            if not re.fullmatch(r'[0-9]{1,6}', s) or not 1 <= int(s) <= 500:
+                raise V('limit')
+            limit = int(s)
+        after = None
+        if 'after' in q:
+            parts = q['after'].split('/')
+            if len(parts) != 2 or not ID_RE.fullmatch(parts[0]) or not ID_RE.fullmatch(parts[1]):
+                raise V('after')
+            after = tuple(parts)
+        team = caller[5:] if caller.startswith('team:') else None
+        keys = []
+        for k in st.exps:
+            if did is not None and k[0] != did:
+                continue
+            if team is not None and st.deps[k[0]]['team_id'] != team:
+                continue
+            if after is not None and not k > after:
+                continue
+            keys.append(k)
+        keys.sort()
+        more = len(keys) > limit
+        return 200, {'exposures': [st.exp_rec(k) for k in keys[:limit]], 'has_more': more}
+
+    # ---- entry from HTTP
+    def handle(self, method, rawpath, headers, raw):
+        u = urlparse(rawpath)
+        path = u.path
+        if path == '/health' and method == 'GET':
+            return 200, {'status': 'ok'}
+        try:
+            if path.startswith('/_test/'):
+                with self.lock:
+                    return self.test_endpoint(method, path, raw)
+            route = None
+            for m, rx, roles, name in ROUTES:
+                if m == method and rx.fullmatch(path):
+                    route = (roles, name)
+                    break
+            if route is None:
+                raise Err(404, 'not_found')
+            with self.lock:
+                st = self.st
+                auth = headers.get('Authorization') or ''
+                if not auth.startswith('Bearer ') or auth[7:] not in st.tok:
+                    raise Err(401, 'unauthenticated')
+                caller = st.tok[auth[7:]]
+                role = 'team' if caller.startswith('team:') else caller
+                if role not in route[0]:
+                    raise Err(403, 'forbidden')
+                body = key = None
+                query = {}
+                if method == 'POST':
+                    # path-id checks come before body parsing; pipeline does them, so pre-check here
+                    self.precheck(st, caller, method, path)
+                    try:
+                        body = json.loads(raw.decode('utf-8')) if raw else None
+                    except Exception:
+                        body = _BAD
+                    key = headers.get('Idempotency-Key')
+                else:
+                    for k, v in parse_qs(u.query, keep_blank_values=True).items():
+                        if len(v) != 1:
+                            raise V('repeated ' + k)
+                        query[k] = v[0]
+                if method == 'POST':
+                    if body is _BAD or body is None:
+                        # validators raise on non-dict; run validation via pipeline on a sentinel
+                        body = {'__bad__': 1} if body is _BAD else body
+                    if key is not None and not 1 <= len(key) <= 200:
+                        key = None
+                    if key is None:
+                        # body validation outranks key validation; still must be 422 either way
+                        raise V('Idempotency-Key')
+                    (status, resp), journal = self.pipeline(st, caller, method, path, query, body, key)
+                    if journal:
+                        e = {'c': caller, 'm': method, 'p': path, 'b': body, 'k': key, 's': status}
+                        self.store.append(e)
+                        self.entries.append(e)
+                    return status, resp
+                (status, resp), _ = self.pipeline(st, caller, method, path, query, body, key)
+                return status, resp
+        except Err as e:
+            return e.status, {'error': {'code': e.code, 'message': e.msg}}
+
+    def precheck(self, st, caller, method, path):
+        for m, rx, roles, name in ROUTES:
+            if m == method:
+                mm = rx.fullmatch(path)
+                if mm:
+                    ids = mm.groups()
+                    if name == 'exploited' and ids[0] not in st.advs:
+                        raise Err(404, 'not_found')
+                    if name in ('scans', 'changes') and ids[0] not in st.deps:
+                        raise Err(404, 'not_found')
+                    return
+
+    def test_endpoint(self, method, path, raw):
+        try:
+            if path == '/_test/reset' and method == 'POST':
+                self.reset(self.parse(raw))
+                return 204, None
+            if path == '/_test/export' and method == 'GET':
+                return 200, self.export()
+            if path == '/_test/import' and method == 'POST':
+                self.do_import(self.parse(raw))
+                return 204, None
+        except Err as e:
+            return e.status, {'error': {'code': e.code, 'message': e.msg}}
+        return 404, {'error': {'code': 'not_found', 'message': 'not found'}}
+
+    def parse(self, raw):
+        try:
+            return json.loads(raw.decode('utf-8'))
+        except Exception:
+            raise V('json')
+
+
+_BAD = object()
+
+SVC = None
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *a):
+        pass
+
+    def do_any(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        raw = self.rfile.read(n) if n else b''
+        try:
+            status, payload = SVC.handle(self.command, self.path, self.headers, raw)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            status, payload = 500, {'error': {'code': 'internal', 'message': str(e)}}
+        body = b'' if payload is None else json.dumps(payload).encode()
+        self.send_response(status)
+        if body:
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_any
+
+
+class Srv(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256
+
+
+if __name__ == '__main__':
+    SVC = Service()
+    Srv(('0.0.0.0', int(os.environ.get('PORT', '8080'))), H).serve_forever()
