@@ -378,7 +378,7 @@ class State:
         scans = [s for s in list(d['scans']) if c is None or s[1] <= c]
         if not scans:
             return rs
-        evs = [(s[0], s[1], s) for s in scans]
+        evs = [(s[0], s[1], None, s, None) for s in scans]
         keys = set()
         for s in scans:
             keys.update(s[2])
@@ -387,20 +387,27 @@ class State:
                 a = self.advs[aid]
                 for r in a['revs']:
                     if c is None or r[1] <= c:
-                        evs.append((r[0], r[1], aid, r[2]))
+                        evs.append((r[0], r[1], aid, r[2], key))
                 g = a['gone']
                 if g is not None and (c is None or g[1] <= c):
-                    evs.append((g[0], g[1], aid, []))
+                    evs.append((g[0], g[1], aid, [], key))
         evs.sort(key=lambda e: (e[0], e[1]))
         cur = {}
         cov = cur.get
-        for e in evs:
-            if isinstance(e[2], tuple):
-                self.moment(rs, e[0], cov, newscan=(e[2][2], e[2][3]))
-            else:
-                cur[e[2]] = e[3]
-                if rs['packages']:
-                    self.moment(rs, e[0], cov, aid=e[2])
+        held = rs['held']
+        pk = rs['packages']
+        for day, _, aid, x, key in evs:
+            if aid is None:
+                self.moment(rs, day, cov, newscan=(x[2], x[3]))
+                pk = rs['packages']
+                continue
+            cur[aid] = x
+            v = pk.get(key)
+            if v is None:
+                if aid in held:
+                    self.moment(rs, day, cov, aid=aid)
+            elif (bool(x) and in_ranges(x, v[1])) != (aid in held):
+                self.moment(rs, day, cov, aid=aid)
         return rs
 
     def rebuild_live(self, did):
