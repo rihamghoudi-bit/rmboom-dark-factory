@@ -370,12 +370,12 @@ class State:
             if not ch or ch[-1][1] != v[0] or ch[-1][2] != vi:
                 ch.append([day, v[0], vi])
 
-    def build(self, d, c=None):
+    def build(self, d, c=None, maxday=None):
         """A deployment's exposures worked out again from every scan and every revision of the
         advisories of the packages it ran, moment by moment; with `c`, from what was accepted
         by then."""
         rs = {'packages': {}, 'viah': [None], 'held': {}, 'made': []}
-        scans = [s for s in list(d['scans']) if c is None or s[1] <= c]
+        scans = [s for s in list(d['scans']) if (c is None or s[1] <= c) and (maxday is None or s[0] <= maxday)]
         if not scans:
             return rs
         evs = [(s[0], s[1], None, s, None) for s in scans]
@@ -386,10 +386,10 @@ class State:
             for aid in self.adv_by_pkg.get(key, ()):
                 a = self.advs[aid]
                 for r in a['revs']:
-                    if c is None or r[1] <= c:
+                    if (c is None or r[1] <= c) and (maxday is None or r[0] <= maxday):
                         evs.append((r[0], r[1], aid, r[2], key))
                 g = a['gone']
-                if g is not None and (c is None or g[1] <= c):
+                if g is not None and (c is None or g[1] <= c) and (maxday is None or g[0] <= maxday):
                     evs.append((g[0], g[1], aid, [], key))
         evs.sort(key=lambda e: (e[0], e[1]))
         cur = {}
@@ -423,14 +423,21 @@ class State:
         d['held'], d['made'] = rs['held'], rs['made']
         self.sorted_keys = None
 
-    def made_at(self, did, c):
+    def made_at(self, did, c, as_of):
+        """A deployment's exposures as known at cutoff `c`, good for reads of days up to `as_of`
+        (every request accepted after the cutoff is dated after `as_of`, except late scans)."""
         d = self.deps[did]
-        if c is None or d['lastev'] <= c:
+        if c is None:
             return d['made']
-        k = (did, c)
+        for sc in list(d['scans']):
+            if sc[1] > c and sc[0] <= as_of:
+                break
+        else:
+            return d['made']
+        k = (did, c, as_of)
         m = self.kmade.get(k)
         if m is None:
-            m = self.build(d, c)['made']
+            m = self.build(d, c, as_of)['made']
             if len(self.kmade) > 4000:
                 self.kmade.pop(next(iter(self.kmade)))
             self.kmade[k] = m
@@ -442,7 +449,7 @@ class State:
         out = []
         advs = self.advs
         for did in sorted(self.deps):
-            made = self.made_at(did, c)
+            made = self.made_at(did, c, as_of)
             if not made:
                 continue
             d = self.deps[did]
