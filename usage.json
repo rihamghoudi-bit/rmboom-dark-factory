@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/rihem/hack",
+  "sessions": 4,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 2454,
+      "cache_write": 6758418,
+      "cache_read": 201658455,
+      "output": 863864,
+      "first": "2026-12-18T09:43:47.187Z",
+      "last": "2026-12-19T16:15:06.273Z",
+      "sessions": 4
+    }
+  }
+}
