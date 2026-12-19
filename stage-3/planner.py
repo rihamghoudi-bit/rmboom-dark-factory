@@ -2,6 +2,8 @@
 upgraded package, and every requirement on an upgraded package, holding; rule 4 is exact over
 sets of upgrades of one deployment."""
 import heapq
+import warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 import os
 import time
 
@@ -9,8 +11,10 @@ POLICY = os.environ.get('POLICY', '')
 VARIANT = os.environ.get('VARIANT', 'look')
 NEWLY_W = float(os.environ.get('NEWLY_W', '1'))
 GAP = float(os.environ.get('GAP', '0.5'))
-BUDGET = float(os.environ.get('PLAN_BUDGET', '0.7'))      # seconds a plan may take
-SOFT = float(os.environ.get('PLAN_SOFT', '0.3'))   # seconds after which no more bundle options are searched
+BUDGET = float(os.environ.get('PLAN_BUDGET', '0.8'))      # seconds a plan may take
+SOFT = float(os.environ.get('PLAN_SOFT', '0.15'))   # seconds after which no more bundle options are searched
+VCAP = int(os.environ.get('PLAN_VCAP', '6'))   # versions of one package considered per deployment
+FORK_AT = int(os.environ.get('PLAN_FORK_AT', '200'))   # candidate pairs from which a plan is searched in a child process
 INF = float('inf')
 
 
@@ -30,6 +34,7 @@ class Ctx:
         self.selected = set()     # slot items taken by the plan
         self.rq = {}
         self.nc = {}
+        self.mrq = {}
         self.fail = {}
         self.t0 = time.time()
 
@@ -54,19 +59,51 @@ class Ctx:
         (holder, required key, lo, hi), or None."""
         run = self.st.deps[did]['packages']
         reqs = self.st.reqs
-
-        def post(k):
-            m = moves.get(k)
-            if m is not None:
-                return m[1]
-            r = run.get(k)
-            return r[1] if r else None
+        rq = self.rq.get(did)
+        if rq is None:
+            self.requirers(did, None)
+            rq = self.rq[did]
         for k, (vs, vt) in moves.items():
             for (r, lo, hi) in reqs.get((k, vt), ()):
-                if not holds(post(r), lo, hi):
+                m = moves.get(r)
+                if m is not None:
+                    pv = m[1]
+                else:
+                    x = run.get(r)
+                    pv = x[1] if x else None
+                if pv is None or (lo is not None and pv < lo) or (hi is not None and pv >= hi):
                     return (k, r, lo, hi)
-            for (h, lo, hi) in self.requirers(did, k):
-                if h not in moves and not holds(vt, lo, hi):
+            for (h, lo, hi) in rq.get(k, ()):
+                if h not in moves and ((lo is not None and vt < lo) or (hi is not None and vt >= hi)):
+                    return (h, k, lo, hi)
+        return None
+
+    def broken_inc(self, did, chosen):
+        """Like `broken` for the plan's moves of this deployment plus `chosen`, given that the
+        plan's own moves already agree with each other."""
+        plan = self.chosen.get(did, {})
+        run = self.st.deps[did]['packages']
+        reqs = self.st.reqs
+        rq = self.rq.get(did)
+        if rq is None:
+            self.requirers(did, None)
+            rq = self.rq[did]
+        mrq = self.mrq.get(did, {})
+        for k, (vs, vt) in chosen.items():
+            for (r, lo, hi) in reqs.get((k, vt), ()):
+                m = chosen.get(r) or plan.get(r)
+                if m is not None:
+                    pv = m[1]
+                else:
+                    x = run.get(r)
+                    pv = x[1] if x else None
+                if pv is None or (lo is not None and pv < lo) or (hi is not None and pv >= hi):
+                    return (k, r, lo, hi)
+            for (h, lo, hi) in rq.get(k, ()):
+                if h not in chosen and h not in plan and ((lo is not None and vt < lo) or (hi is not None and vt >= hi)):
+                    return (h, k, lo, hi)
+            for (h, lo, hi) in mrq.get(k, ()):
+                if h not in chosen and ((lo is not None and vt < lo) or (hi is not None and vt >= hi)):
                     return (h, k, lo, hi)
         return None
 
@@ -101,6 +138,10 @@ class Ctx:
         """Yield sets of upgrades ({key: (text, order)}) of `did` that start with `root`
         ({key: (text, order)}), repair every requirement they break and fit the slots left."""
         plan_moves = self.chosen.get(did, {})
+        if max_size >= len(root) and self.extra_cost(root) <= self.left() and self.broken_inc(did, root) is None:
+            return [dict(root)]
+        if len(root) >= max_size and max_size != 99:
+            return []
         seen = self.fail.setdefault(did, set()) if exact and max_size == 99 else set()
         out = []
         nodes = [0]
@@ -116,8 +157,7 @@ class Ctx:
             nodes[0] += 1
             if self.extra_cost(chosen) > room:
                 return
-            moves = {**plan_moves, **chosen}
-            p = self.broken(did, moves)
+            p = self.broken_inc(did, chosen)
             if p is None:
                 out.append(dict(chosen))
                 return
@@ -130,7 +170,7 @@ class Ctx:
             hn = self.newer(did, h, taken)
             if not exact:
                 rn = rn[-2:] + rn[:1]
-                post_r = moves.get(r, (None, None))[1]
+                post_r = (chosen.get(r) or plan_moves.get(r) or (None, None))[1]
                 if post_r is None:
                     post_r = self.st.deps[did]['packages'].get(r, (None, None))[1]
                 ok = []
@@ -157,11 +197,56 @@ class Ctx:
 
 
 def make_plan(st, day, slots):
+    """The day's upgrades. A big search runs in a forked child, so that the other threads of the
+    service (reads, other requests) cannot slow it through the interpreter lock."""
     if slots == 0:
         return []
     cands = st.candidates(day)
     if not cands:
         return []
+    if len(cands) >= FORK_AT and hasattr(os, 'fork'):
+        try:
+            return forked(st, day, slots, cands)
+        except Exception:
+            pass
+    return plan_with(st, day, slots, cands)
+
+
+def forked(st, day, slots, cands):
+    import json
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:                 # child: compute, write, leave without cleanup
+        code = 1
+        try:
+            os.close(r)
+            data = json.dumps(plan_with(st, day, slots, cands)).encode()
+            view = memoryview(data)
+            while view:
+                n = os.write(w, view)
+                view = view[n:]
+            code = 0
+        except BaseException:
+            pass
+        finally:
+            os._exit(code)
+    os.close(w)
+    chunks = []
+    try:
+        while True:
+            b = os.read(r, 1 << 16)
+            if not b:
+                break
+            chunks.append(b)
+    finally:
+        os.close(r)
+        _, status = os.waitpid(pid, 0)
+    if status != 0:
+        raise RuntimeError('plan child failed')
+    return json.loads(b''.join(chunks))
+
+
+def plan_with(st, day, slots, cands):
     ctx = Ctx(st, day, slots)
     if POLICY == 'start':
         start_plan(st, ctx, cands)
@@ -179,8 +264,11 @@ def commit(ctx, did, sol):
     cur = ctx.chosen.setdefault(did, {})
     ctx.fail.clear()
     cur.update(sol)
+    mq = ctx.mrq.setdefault(did, {})
     for k, (vs, vt) in sol.items():
         ctx.selected.add(item(did, k, vt))
+        for (r, lo, hi) in ctx.st.reqs.get((k, vt), ()):
+            mq.setdefault(r, []).append((k, lo, hi))
 
 
 def smart_plan(st, ctx, cands):
@@ -214,6 +302,11 @@ def smart_plan(st, ctx, cands):
     for (did, key), (opens, vers) in sorted(cands.items(), key=lambda kv: -info(kv[0][0], kv[0][1])[2]):
         scale = st.next_gap(did, day) ** GAP if GAP else 1.0
         mends = 0
+        vcap = VCAP if ctx.slots < len(cands) else 3
+        if len(vers) > vcap:
+            vers = vers[:vcap // 3] + vers[-(vcap - vcap // 3):]
+        if time.time() - ctx.t0 > SOFT:
+            vers = vers[:1] + vers[-1:]
         for vt, vs in reversed(vers):
             root = {key: (vs, vt)}
             if ctx.broken(did, root) is None:

@@ -159,6 +159,9 @@ class State:
         self.hist = {}      # did -> [(day, criticality, windows, last_scan_day, packages, viah)]
         self.histd = {}     # did -> [day of each hist entry]
         self.eps = {}       # did -> {aid: [[opened, closed|None], ...]}
+        self.snaps = {}      # day -> (rows at the end of that day, first day with other rows)
+        self.snapkeys = []
+        self.pcache = {}     # responses to reads of days before the highest (final)
         self.floor = 0      # as_of below this is refused (history before an import of an older export)
         if reset:
             for t in reset['teams']:
@@ -253,19 +256,13 @@ class State:
                 'overdue': self.highest > e['fix_by'],
                 'via': self.via_map(self.deps[did]['packages'], self.deps[did]['viah'])[a['package']]}
 
-    def past_rows(self, as_of, team=None, did=None, eco=None):
-        """Exposures open at the end of `as_of`, sorted by deployment then advisory, as tuples
+    def rows_end_of(self, as_of):
+        """All exposures open at the end of `as_of`, sorted by deployment then advisory, as tuples
         (did, aid, criticality, fix_by, exploited, opened, version, via)."""
-        ck = ('past', as_of, team, did, eco)
-        hit = self.cache.get(ck)
-        if hit is not None:
-            return hit
         out = []
         advs = self.advs
-        for d in ([did] if did is not None else sorted(self.eps)):
-            if team is not None and self.deps[d]['team_id'] != team:
-                continue
-            em = self.eps.get(d)
+        for d in sorted(self.eps):
+            em = self.eps[d]
             if not em:
                 continue
             ent = self.at(d, as_of)
@@ -283,15 +280,43 @@ class State:
                     continue
                 a = advs[aid]
                 key = a['package']
-                if eco is not None and key[0] != eco:
-                    continue
                 if via is None:
                     via = self.via_map(pk, ent[5])
                 ed = a['exploited_day']
                 out.append((d, aid, ent[1], opened + fixdays(a['severity']), ed is not None and ed <= as_of,
                             opened, pk[key][0], via[key]))
-        self.cache[ck] = out
         return out
+
+    def keep_snapshot(self, day, rows, nxt):
+        if day not in self.snaps:
+            bisect.insort(self.snapkeys, day)
+        self.snaps[day] = (rows, nxt)
+
+    def past_rows(self, as_of, team=None, did=None, eco=None):
+        ck = ('past', as_of, team, did, eco)
+        hit = self.cache.get(ck)
+        if hit is not None:
+            return hit
+        rows = None
+        if as_of < self.highest:
+            i = bisect.bisect_right(self.snapkeys, as_of) - 1
+            if i >= 0:
+                r, nxt = self.snaps[self.snapkeys[i]]
+                if as_of < nxt:
+                    rows = r
+            if rows is None:
+                rows = self.rows_end_of(as_of)
+                self.keep_snapshot(as_of, rows, as_of + 1)
+        else:
+            rows = self.rows_end_of(as_of)
+        if team is not None or did is not None or eco is not None:
+            deps = self.deps
+            advs = self.advs
+            rows = [r for r in rows if (did is None or r[0] == did)
+                    and (team is None or deps[r[0]]['team_id'] == team)
+                    and (eco is None or advs[r[1]]['package'][0] == eco)]
+        self.cache[ck] = rows
+        return rows
 
     def past_row(self, r, as_of):
         a = self.advs[r[1]]
@@ -401,11 +426,12 @@ class State:
                 cmap = self.contain_map(key)
                 gone = self.yanked.get(key, ())
                 vers = []
-                for vt, vs in self.rel_sorted.get(key, ()):
-                    if vt <= cur or vt in gone:
+                lst = self.rel_sorted.get(key, ())
+                for i in range(bisect.bisect_right(lst, (cur, '\U0010ffff')), len(lst)):
+                    vt, vs = lst[i]
+                    if vt in gone:
                         continue
-                    cont = cmap[vt]
-                    if any(a not in cont for a in opens):
+                    if not cmap[vt].issuperset(opens):
                         vers.append((vt, vs))
                 if vers:
                     out[(did, key)] = (opens, vers)
@@ -555,6 +581,7 @@ class Service:
         self.lock = threading.Lock()
         self.replay_result = None
         self.compat = 0
+        self.importing = False
         self.cv = threading.Condition()
         self.iolock = threading.Lock()
         self.pending = []
@@ -634,6 +661,7 @@ class Service:
         try:
             if doc['reset'] is not None:
                 validate_reset(doc['reset'])
+            self.importing = True
             st = State(doc['reset'])
             base = {'c', 'm', 'p', 'b', 'k', 's'}
             legacy = {1: 'v1', 2: 'v2'}.get(doc['version'])
@@ -650,6 +678,8 @@ class Service:
             raise V('import')
         except Exception:
             raise V('import')
+        finally:
+            self.importing = False
         self.st = st
         self.entries = journal
         with self.iolock:
@@ -690,8 +720,14 @@ class Service:
         try:
             if nb['day'] < st.highest:
                 raise Err(409, 'stale_time')
+            pre = None
+            if nb['day'] > st.highest and not self.replaying and not self.importing \
+                    and st.highest not in st.snaps:
+                pre = (st.highest, st.rows_end_of(st.highest))     # the end of the day that is closing
             out = getattr(self, 'h_' + name)(st, caller, ids, nb)
             status, resp = out
+            if pre is not None:
+                st.keep_snapshot(pre[0], pre[1], nb['day'])
             st.highest = nb['day']
             st.cache = {}
         except Err as e:
@@ -945,12 +981,21 @@ class Service:
 
     def h_get_dep(self, st, caller, ids, q):
         ck = ('dep', ids[0], q.get('as_of'))
-        c = st.cache.get(ck)
+        c = st.cache.get(ck) or st.pcache.get(ck)
         if c is None:
             a = self.as_of_arg(st, q)
             rec = st.dep_rec(ids[0]) if a is None else st.dep_rec_at(ids[0], a)
-            c = st.cache[ck] = (200, RawJson({'deployment': rec}))
+            c = (200, RawJson({'deployment': rec}))
+            self.remember(st, ck, c, a)
         return c
+
+    def remember(self, st, ck, c, a):
+        if a is not None and a < st.highest:
+            if len(st.pcache) > 600:
+                st.pcache.pop(next(iter(st.pcache)))
+            st.pcache[ck] = c
+        else:
+            st.cache[ck] = c
 
     def h_plans(self, st, caller, ids, b):
         if b['day'] in st.plans:
@@ -965,11 +1010,12 @@ class Service:
 
     def h_summary(self, st, caller, ids, q):
         ck = ('summary', q.get('as_of'))
-        c = st.cache.get(ck)
+        c = st.cache.get(ck) or st.pcache.get(ck)
         if c is None:
             a = self.as_of_arg(st, q)
             status, obj = self._summary(st) if a is None else self._summary_at(st, a)
-            c = st.cache[ck] = (status, RawJson(obj))
+            c = (status, RawJson(obj))
+            self.remember(st, ck, c, a)
         return c
 
     def _summary_at(self, st, a):
@@ -1000,10 +1046,12 @@ class Service:
 
     def h_exposures(self, st, caller, ids, q):
         ck = ('exp', caller if caller.startswith('team:') else 'ops', tuple(sorted(q.items())))
-        c = st.cache.get(ck)
+        c = st.cache.get(ck) or st.pcache.get(ck)
         if c is None:
             status, obj = self._exposures(st, caller, ids, q)
-            c = st.cache[ck] = (status, RawJson(obj))
+            c = (status, RawJson(obj))
+            a = int(q['as_of']) if 'as_of' in q and q['as_of'].isdigit() else None
+            self.remember(st, ck, c, a)
         return c
 
     def _exposures(self, st, caller, ids, q):
@@ -1088,7 +1136,7 @@ class Service:
             if caller != 'ops':
                 return None
             q = self.qdict(u.query)
-            return None if q is None else st.cache.get(('summary', q.get('as_of')))
+            return None if q is None else (st.cache.get(('summary', q.get('as_of'))) or st.pcache.get(('summary', q.get('as_of'))))
         if path == '/exposures':
             if team is None and caller != 'ops':
                 return None
@@ -1097,14 +1145,15 @@ class Service:
                 if len(v) != 1:
                     return None
                 q[k] = v[0]
-            return st.cache.get(('exp', caller if team else 'ops', tuple(sorted(q.items()))))
+            k = ('exp', caller if team else 'ops', tuple(sorted(q.items())))
+            return st.cache.get(k) or st.pcache.get(k)
         if path.startswith('/deployments/') and path.count('/') == 2:
             did = path[13:]
             d = st.deps.get(did)
             if d is None or (team is not None and d['team_id'] != team) or (team is None and caller != 'ops'):
                 return None
             q = self.qdict(u.query)
-            return None if q is None else st.cache.get(('dep', did, q.get('as_of')))
+            return None if q is None else (st.cache.get(('dep', did, q.get('as_of'))) or st.pcache.get(('dep', did, q.get('as_of'))))
         return None
 
     @staticmethod
