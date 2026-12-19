@@ -13,8 +13,9 @@ NEWLY_W = float(os.environ.get('NEWLY_W', '1'))
 GAP = float(os.environ.get('GAP', '0.5'))
 BUDGET = float(os.environ.get('PLAN_BUDGET', '0.8'))      # seconds a plan may take
 SOFT = float(os.environ.get('PLAN_SOFT', '0.15'))   # seconds after which no more bundle options are searched
-VCAP = int(os.environ.get('PLAN_VCAP', '6'))   # versions of one package considered per deployment
+VCAP = int(os.environ.get('PLAN_VCAP', '30'))   # versions of one package considered per deployment
 FORK_AT = int(os.environ.get('PLAN_FORK_AT', '1000000000'))   # candidate pairs from which a plan is searched in a child process
+KEEPX = int(os.environ.get('PLAN_KEEPX', '40'))
 INF = float('inf')
 
 
@@ -315,7 +316,7 @@ def smart_plan(st, ctx, cands):
         return (wtot - iw) - NEWLY_W * st.deps[did]['criticality'] * newly
 
     items = list(cands.items())
-    if len(items) > 8 * ctx.slots + 100:
+    if len(items) > KEEPX * ctx.slots + 100:
         items.sort(key=lambda kv: -info(kv[0][0], kv[0][1])[2])
     need = sum(len(st.deps[d]['packages']) for d in {p[0] for p in cands})
     if ctx.slots >= need:
@@ -387,7 +388,7 @@ def smart_plan(st, ctx, cands):
             import sys
             print('PLAN', day, 'slots', ctx.slots, 'pairs', len(cands), 'rich total %.3f' % (time.time() - ctx.t0), file=sys.stderr, flush=True)
         return
-    keep = 8 * ctx.slots + 100
+    keep = KEEPX * ctx.slots + 100
     if len(items) > keep:
         items = items[:keep]
     sig_pairs = {}       # signature (frozenset of items) -> {pair: (net, solution)}
@@ -406,7 +407,7 @@ def smart_plan(st, ctx, cands):
             opts = []
             degraded = False
             mends = 0
-            vcap = VCAP if npairs < 800 else 4 if npairs < 1800 else 3
+            vcap = VCAP if npairs < 1200 else 4 if npairs < 2400 else 3
             if ctx.slots >= npairs:
                 vcap = 3
             if len(vers) > vcap:
