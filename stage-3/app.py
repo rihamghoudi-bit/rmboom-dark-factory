@@ -155,6 +155,8 @@ class State:
         self._base = {}
         self.cache = {}
         self.contain = {}   # pkg -> {vstr: frozenset(aids)}
+        self.candcache = {}
+        self.wver = 0       # bumped by what changes the closing versions: releases, yanks, advisories
         self.reqs = {}      # (key, order) -> tuple of (required key, lo, hi)
         self.hist = {}      # did -> [(day, criticality, windows, last_scan_day, packages, viah)]
         self.histd = {}     # did -> [day of each hist entry]
@@ -405,18 +407,17 @@ class State:
                 return k
         return 14
 
-    def candidates(self, day):
-        """{(did, key): (cur_order, [(order, text, closed_ids)])} for every deployment the plan may
-        touch today: in its windows, not frozen, running a package with an open exposure that
-        some released, unyanked, newer version closes."""
-        out = {}
-        for did in sorted(self.deps):
-            d = self.deps[did]
-            if day % 7 not in d['windows'] or self.frozen(did, day):
-                continue
-            open_ids = self.exp_by_dep.get(did)
-            if not open_ids:
-                continue
+    def dep_candidates(self, did):
+        """{key: (opens, vers)} for the deployment: running packages with an open exposure that
+        some released, unyanked, newer version closes. Kept until the deployment is scanned or a
+        release, yank or advisory changes the world."""
+        d = self.deps[did]
+        ck = self.candcache.get(did)
+        if ck is not None and ck[0] == self.wver and ck[1] == d.get('ver', 0):
+            return ck[2]
+        res = {}
+        open_ids = self.exp_by_dep.get(did)
+        if open_ids:
             bypkg = {}
             for aid in open_ids:
                 bypkg.setdefault(self.advs[aid]['package'], []).append(aid)
@@ -434,7 +435,20 @@ class State:
                     if not cmap[vt].issuperset(opens):
                         vers.append((vt, vs))
                 if vers:
-                    out[(did, key)] = (opens, vers)
+                    res[key] = (opens, vers)
+        self.candcache[did] = (self.wver, d.get('ver', 0), res)
+        return res
+
+    def candidates(self, day):
+        """{(did, key): (opens, [(order, text)])} for every deployment the plan may touch today:
+        in its windows and not frozen."""
+        out = {}
+        for did in sorted(self.deps):
+            d = self.deps[did]
+            if day % 7 not in d['windows'] or self.frozen(did, day):
+                continue
+            for key, v in self.dep_candidates(did).items():
+                out[(did, key)] = v
         return out
 
     def make_plan(self, day, slots):
@@ -881,6 +895,7 @@ class Service:
         lst.append((o, b['version']))
         lst.sort()
         st.contain.pop(key, None)
+        st.wver += 1
         req = b.get('requires') or []
         if req:
             st.reqs[(key, o)] = tuple(
@@ -900,6 +915,7 @@ class Service:
         if o in st.yanked.get(key, ()):
             raise Err(409, 'already_yanked')
         st.yanked.setdefault(key, set()).add(o)
+        st.wver += 1
         return 200, {'yank': {'ecosystem': eco, 'package': b['package'], 'version': rel[0], 'day': b['day']}}
 
     def h_freezes(self, st, caller, ids, b):
@@ -922,6 +938,7 @@ class Service:
                         'severity': b['severity'], 'likelihood': b['likelihood'],
                         'published_day': b['day'], 'exploited_day': None}
         st.adv_by_pkg.setdefault(key, []).append(aid)
+        st.wver += 1
         st.contain.pop(key, None)
         st.sorted_keys = None
         for did, d in st.deps.items():
@@ -954,6 +971,7 @@ class Service:
         d = st.deps[did]
         d['packages'] = pk
         d['viah'] = [None]
+        d['ver'] = d.get('ver', 0) + 1
         d['last_scan_day'] = b['day']
         st.refresh_dep(did, b['day'])
         st.snap(did, b['day'])

@@ -14,7 +14,7 @@ GAP = float(os.environ.get('GAP', '0.5'))
 BUDGET = float(os.environ.get('PLAN_BUDGET', '0.8'))      # seconds a plan may take
 SOFT = float(os.environ.get('PLAN_SOFT', '0.15'))   # seconds after which no more bundle options are searched
 VCAP = int(os.environ.get('PLAN_VCAP', '6'))   # versions of one package considered per deployment
-FORK_AT = int(os.environ.get('PLAN_FORK_AT', '200'))   # candidate pairs from which a plan is searched in a child process
+FORK_AT = int(os.environ.get('PLAN_FORK_AT', '1000000000'))   # candidate pairs from which a plan is searched in a child process
 INF = float('inf')
 
 
@@ -36,10 +36,16 @@ class Ctx:
         self.nc = {}
         self.mrq = {}
         self.fail = {}
+        self.pruned = False
+        self.aborted = False
+        self.fired = False
         self.t0 = time.time()
 
     def late(self):
-        return time.time() - self.t0 > BUDGET
+        if time.time() - self.t0 > BUDGET:
+            self.fired = True
+            return True
+        return False
 
     def left(self):
         return self.slots - len(self.selected)
@@ -144,14 +150,20 @@ class Ctx:
             return []
         seen = self.fail.setdefault(did, set()) if exact and max_size == 99 else set()
         out = []
+        local = set()
         nodes = [0]
         room = self.left()
+        self.pruned = self.aborted = False
 
         def search(chosen):
-            if len(out) >= limit or nodes[0] > (4000 if exact else 150) or self.late():
+            if len(out) >= limit:
+                return
+            if nodes[0] > (4000 if exact else 150) or self.late():
+                self.aborted = True
                 return
             nodes[0] += 1
             if self.extra_cost(chosen) > room:
+                self.pruned = True
                 return
             p = self.broken_inc(did, chosen)
             if p is None:
@@ -161,8 +173,11 @@ class Ctx:
                 return
             sig = frozenset((k, v[1]) for k, v in chosen.items())
             if sig in seen:
+                if sig not in local:
+                    self.pruned = True      # an earlier search's verdict: it may have been decided by the slots
                 return
             seen.add(sig)
+            local.add(sig)
             h, r, lo, hi = p
             taken = set(plan_moves) | set(chosen)
             opts = []
@@ -252,6 +267,9 @@ def plan_with(st, day, slots, cands):
         start_plan(st, ctx, cands)
     else:
         smart_plan(st, ctx, cands)
+    if ctx.fired:
+        import sys
+        print('PLAN BUDGET FIRED day', day, 'slots', slots, 'pairs', len(cands), file=sys.stderr, flush=True)
     ups = []
     for did in sorted(ctx.chosen):
         for k in sorted(ctx.chosen[did]):
@@ -296,7 +314,49 @@ def smart_plan(st, ctx, cands):
                 newly += base[a]
         return (wtot - iw) - NEWLY_W * st.deps[did]['criticality'] * newly
 
-    items = sorted(cands.items(), key=lambda kv: -info(kv[0][0], kv[0][1])[2])
+    items = list(cands.items())
+    if len(items) > 8 * ctx.slots + 100:
+        items.sort(key=lambda kv: -info(kv[0][0], kv[0][1])[2])
+    need = sum(len(st.deps[d]['packages']) for d in {p[0] for p in cands})
+    if ctx.slots >= need:
+        # slots cannot bind: every deployment is planned on its own, and a deployment whose state
+        # and whose world (releases, yanks, advisories) did not change keeps yesterday's answer
+        wv = getattr(st, 'wver', 0)
+        bydep = {}
+        for (did, key), v in items:
+            bydep.setdefault(did, []).append(((did, key), v))
+        pc = st.__dict__.setdefault('plancache', {})
+        for did in sorted(bydep):
+            dv = st.deps[did].get('ver', 0)
+            hit = pc.get(did)
+            if hit is not None and hit[0] == wv and hit[1] == dv:
+                commit(ctx, did, hit[2])
+                continue
+            for (pair, (opens, vers)) in bydep[did]:
+                key = pair[1]
+                scale = st.next_gap(did, day) ** GAP if GAP else 1.0
+                vs3 = vers if len(vers) <= 3 else [vers[0], vers[-2], vers[-1]]
+                best = sorted(((net_move(did, key, vt) * scale, vt, vs) for vt, vs in vs3), key=lambda x: (-x[0], x[1]))
+                done = False
+                for net, vt, vs in best:
+                    root = {key: (vs, vt)}
+                    if ctx.broken_inc(did, root) is None:
+                        commit(ctx, did, root)
+                        done = True
+                        break
+                if not done and time.time() - ctx.t0 < SOFT:
+                    for net, vt, vs in best[:2]:
+                        sols = ctx.solutions(did, {key: (vs, vt)}, False, limit=1)
+                        if sols:
+                            commit(ctx, did, sols[0])
+                            break
+            exact_fill(st, ctx, cands, net_move, only=did)
+            if not ctx.late():
+                pc[did] = (wv, dv, dict(ctx.chosen.get(did, {})))
+        if os.environ.get('PLAN_DEBUG'):
+            import sys
+            print('PLAN', day, 'slots', ctx.slots, 'pairs', len(cands), 'indep total %.3f' % (time.time() - ctx.t0), file=sys.stderr, flush=True)
+        return
     if ctx.slots >= len(cands):
         # room for every pair: no ranking is needed, only a good version for each
         for (did, key), (opens, vers) in items:
@@ -333,28 +393,45 @@ def smart_plan(st, ctx, cands):
     sig_pairs = {}       # signature (frozenset of items) -> {pair: (net, solution)}
     pair_sigs = {}
     by_item = {}
+    oc = st.__dict__.setdefault('optcache', {})
+    wv = getattr(st, 'wver', 0)
+    npairs = len(cands)
     for (did, key), (opens, vers) in items:
         scale = st.next_gap(did, day) ** GAP if GAP else 1.0
-        mends = 0
-        vcap = VCAP if ctx.slots < len(cands) else 3
-        if len(vers) > vcap:
-            vers = vers[:vcap // 3] + vers[-(vcap - vcap // 3):]
-        if time.time() - ctx.t0 > SOFT:
-            vers = vers[:1] + vers[-1:]
-        for vt, vs in reversed(vers):
-            root = {key: (vs, vt)}
-            if ctx.broken(did, root) is None:
-                sols = [root]
-            elif mends >= 3 or time.time() - ctx.t0 > SOFT:
-                continue
-            else:
-                mends += 1
-                sols = ctx.solutions(did, root, False, limit=2)
-            for sol in sols:
-                net = sum(net_move(did, k, v[1]) for k, v in sol.items()) * scale
-                S = frozenset(item(did, k, v[1]) for k, v in sol.items())
-                sig_pairs.setdefault(S, {})[(did, key)] = (net, sol)
-                pair_sigs.setdefault((did, key), []).append(S)
+        dv = st.deps[did].get('ver', 0)
+        hit = oc.get((did, key))
+        if hit is not None and hit[0] == wv and hit[1] == dv:
+            opts = hit[2]
+        else:
+            opts = []
+            degraded = False
+            mends = 0
+            vcap = VCAP if npairs < 800 else 4 if npairs < 1800 else 3
+            if ctx.slots >= npairs:
+                vcap = 3
+            if len(vers) > vcap:
+                vers = vers[:vcap // 3] + vers[-(vcap - vcap // 3):]
+            if time.time() - ctx.t0 > SOFT:
+                vers = vers[:1] + vers[-1:]
+                degraded = True
+            for vt, vs in reversed(vers):
+                root = {key: (vs, vt)}
+                if ctx.broken(did, root) is None:
+                    sols = [root]
+                elif mends >= 3 or time.time() - ctx.t0 > SOFT:
+                    degraded = True
+                    continue
+                else:
+                    mends += 1
+                    sols = ctx.solutions(did, root, False, limit=2)
+                for sol in sols:
+                    opts.append((frozenset(item(did, k, v[1]) for k, v in sol.items()), sol))
+            if not degraded and not ctx.late():
+                oc[(did, key)] = (wv, dv, opts)
+        for S, sol in opts:
+            net = sum(net_move(did, k, v[1]) for k, v in sol.items()) * scale
+            sig_pairs.setdefault(S, {})[(did, key)] = (net, sol)
+            pair_sigs.setdefault((did, key), []).append(S)
     for S in sig_pairs:
         for it in S:
             by_item.setdefault(it, set()).add(S)
@@ -434,24 +511,35 @@ def smart_plan(st, ctx, cands):
         print('PLAN', day, 'slots', ctx.slots, 'pairs', len(cands), 'opts %.3f greedy %.3f total %.3f' % (ctx.t_opts, ctx.t_greedy, time.time() - ctx.t0), file=sys.stderr, flush=True)
 
 
-def exact_fill(st, ctx, cands, net_move):
+def exact_fill(st, ctx, cands, net_move, only=None):
     day = ctx.day
+    dead = st.__dict__.setdefault('deadcache', {})
     changed = True
     while changed and ctx.left() > 0 and not ctx.late():
         changed = False
-        order = sorted(cands, key=lambda p: p)
+        order = sorted(cands if only is None else (p for p in cands if p[0] == only), key=lambda p: p)
         for (did, key) in order:
             if ctx.left() <= 0 or ctx.late():
                 break
             if key in ctx.chosen.get(did, {}):
                 continue
+            sig = (getattr(st, 'wver', 0), st.deps[did].get('ver', 0),
+                   frozenset((k, v[1]) for k, v in ctx.chosen.get(did, {}).items()))
+            if dead.get((did, key)) == sig:
+                continue
             vers = cands[(did, key)][1][::-1]
+            clean = True
+            found = False
             for vt, vs in vers:
                 sols = ctx.solutions(did, {key: (vs, vt)}, True, limit=1)
                 if sols:
                     commit(ctx, did, sols[0])
-                    changed = True
+                    changed = found = True
                     break
+                if ctx.pruned or ctx.aborted:
+                    clean = False
+            if not found and clean:
+                dead[(did, key)] = sig
 
 
 def start_plan(st, ctx, cands):
