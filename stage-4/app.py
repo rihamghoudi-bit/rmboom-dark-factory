@@ -159,6 +159,11 @@ class State:
         self.reqs = {}      # (key, order) -> tuple of (required key, lo, hi)
         self.pcache = {}     # responses to reads of days before the highest (dropped when the past changes)
         self.kcache = {}     # responses to reads of what was known (final)
+        self.psnap = {}      # day -> per-deployment exposures open at the end of it, as known now
+        self.late = []       # (seq, day, did) of the scans that reached back
+        self.flags = []      # (seq, aid) of the exploit flags
+        self.didlist = sorted(x['deployment_id'] for x in reset['deployments']) if reset else []
+        self.didx = {x: i for i, x in enumerate(self.didlist)}
         self.kmade = {}      # (did, cutoff) -> exposure history of a deployment as known then
         self.pver = 0        # bumped whenever what is known about earlier days changes
         self.floor = 0      # as_of below this is refused (history before an import of an older export)
@@ -443,34 +448,83 @@ class State:
             self.kmade[k] = m
         return m
 
+    def dep_part(self, did, as_of, c=None, made=None):
+        """The exposures of one deployment open at the end of `as_of` (known at cutoff `c`),
+        sorted by advisory, as tuples (did, aid, criticality, fix_by, exploited, opened, version,
+        via, accepted_until, severity)."""
+        if made is None:
+            made = self.made_at(did, c, as_of)
+        if not made:
+            return []
+        d = self.deps[did]
+        advs = self.advs
+        crit = None
+        part = []
+        for rec in made:
+            if rec['o'] > as_of or (rec['c'] is not None and rec['c'] <= as_of):
+                continue
+            if crit is None:
+                crit = self.setting_at(d, as_of, c)[2]
+            a = advs[rec['a']]
+            sev = self.sev_at(a, as_of, c)
+            ch = rec['ch']
+            i = len(ch) - 1
+            while ch[i][0] > as_of:
+                i -= 1
+            part.append((did, rec['a'], crit, rec['o'] + fixdays(sev), self.exploited_at(a, as_of, c),
+                         rec['o'], ch[i][1], ch[i][2], self.accepted_until(did, rec['a'], as_of, c), sev))
+        part.sort()
+        return part
+
+    def snap_parts(self, as_of, final=False):
+        """Per-deployment parts of the day `as_of` (shared between days when unchanged)."""
+        p = self.psnap.get(as_of)
+        if p is not None:
+            return p
+        prev = self.psnap.get(as_of - 1)
+        p = [self.dep_part(did, as_of) for did in self.didlist]
+        if prev is not None:
+            p = [q if o == q else o for o, q in zip(p, prev)]
+        if as_of < self.highest or final:
+            if len(self.psnap) > 1000:
+                self.psnap.pop(next(iter(self.psnap)))
+            self.psnap[as_of] = p
+        return p
+
+    def patch_snaps(self, idx_dids, from_day):
+        """What is known about days from `from_day` on changed for these deployments."""
+        for day in [k for k in self.psnap if k >= from_day]:
+            p = self.psnap[day]
+            for did in idx_dids:
+                p[self.didx[did]] = self.dep_part(did, day)
+
     def rows_end_of(self, as_of, c=None):
         """All exposures open at the end of `as_of`, as known at cutoff `c`, sorted by deployment then
-        advisory, as tuples (did, aid, criticality, fix_by, exploited, opened, version, via, accepted_until, severity)."""
+        advisory (see dep_part)."""
+        if c is None:
+            parts = self.snap_parts(as_of)
+        else:
+            # what was accepted after the cutoff is dated after `as_of`, except late scans and
+            # exploit flags that reach back
+            parts = list(self.snap_parts(as_of))
+            for seq, day, did in reversed(self.late):
+                if seq <= c:
+                    break
+                if day <= as_of:
+                    parts[self.didx[did]] = self.dep_part(did, as_of, c)
+            lost = set()
+            for seq, aid in reversed(self.flags):
+                if seq <= c:
+                    break
+                if self.advs[aid]['exploited_day'] <= as_of:
+                    lost.add(aid)
+            if lost:
+                for i, part in enumerate(parts):
+                    if any(r[1] in lost for r in part):
+                        parts[i] = [r[:4] + (False if r[1] in lost else r[4],) + r[5:] for r in part]
         out = []
-        advs = self.advs
-        for did in sorted(self.deps):
-            made = self.made_at(did, c, as_of)
-            if not made:
-                continue
-            d = self.deps[did]
-            crit = None
-            part = []
-            for rec in made:
-                if rec['o'] > as_of or (rec['c'] is not None and rec['c'] <= as_of):
-                    continue
-                if crit is None:
-                    crit = self.setting_at(d, as_of, c)[2]
-                a = advs[rec['a']]
-                sev = self.sev_at(a, as_of, c)
-                ch = rec['ch']
-                i = len(ch) - 1
-                while ch[i][0] > as_of:
-                    i -= 1
-                part.append((did, rec['a'], crit, rec['o'] + fixdays(sev), self.exploited_at(a, as_of, c),
-                             rec['o'], ch[i][1], ch[i][2], self.accepted_until(did, rec['a'], as_of, c), sev))
-            if part:
-                part.sort()
-                out.extend(part)
+        for part in parts:
+            out.extend(part)
         return out
 
     def past_rows(self, as_of, c=None, team=None, did=None, eco=None):
@@ -893,6 +947,8 @@ class Service:
             st.cur_seq = st.seq + 1
             out = getattr(self, 'h_' + name)(st, caller, ids, nb)
             status, resp = out
+            if nb['day'] > st.highest and not self.replaying and not self.importing and st.didlist:
+                st.snap_parts(st.highest, True)      # the day that is ending
             st.note_highest(nb['day'])
             st.seq += 1
             st.cache = {}
@@ -1186,7 +1242,9 @@ class Service:
             raise Err(409, 'before_publication')
         a['exploited_day'] = since
         a['exp_seq'] = st.cur_seq
+        st.flags.append((st.cur_seq, ids[0]))
         if since < st.highest:
+            st.patch_snaps([did for did, d in st.deps.items() if any(r['a'] == ids[0] for r in d['made'])], since)
             st.pver += 1
             st.pcache = {}
         return 200, {'advisory': st.adv_rec(ids[0])}
@@ -1234,6 +1292,8 @@ class Service:
                 d['packages'] = pk
                 d['viah'] = viah
             st.rebuild_live(did)
+            st.late.append((seq, b['day'], did))
+            st.patch_snaps((did,), b['day'])
             st.pver += 1
             st.pcache = {}
         return 200, {'deployment': st.dep_rec(did)}
