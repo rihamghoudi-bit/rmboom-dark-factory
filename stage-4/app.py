@@ -1310,7 +1310,7 @@ class Service:
             cut = self.known_arg(st, q, a)
             status, obj = self._summary(st) if a is None else self._summary_at(st, a, cut)
             c = (status, RawJson(obj))
-            self.remember(st, ck, c, a, cut, pv)
+            self.remember(st, ck, c, None if 'known' in q and cut is None else a, cut, pv)
         return c
 
     def _summary_at(self, st, a, cut):
@@ -1349,7 +1349,7 @@ class Service:
             pv = st.pver
             status, obj, a, cut = self._exposures(st, caller, ids, q)
             c = (status, RawJson(obj))
-            self.remember(st, ck, c, a, cut, pv)
+            self.remember(st, ck, c, None if 'known' in q and cut is None else a, cut, pv)
         return c
 
     def _exposures(self, st, caller, ids, q):
