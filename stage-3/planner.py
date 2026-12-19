@@ -150,10 +150,6 @@ class Ctx:
         def search(chosen):
             if len(out) >= limit or nodes[0] > (4000 if exact else 150) or self.late():
                 return
-            sig = frozenset((k, v[1]) for k, v in chosen.items())
-            if sig in seen:
-                return
-            seen.add(sig)
             nodes[0] += 1
             if self.extra_cost(chosen) > room:
                 return
@@ -163,6 +159,10 @@ class Ctx:
                 return
             if len(chosen) >= max_size or (not exact and len(chosen) >= 4):
                 return
+            sig = frozenset((k, v[1]) for k, v in chosen.items())
+            if sig in seen:
+                return
+            seen.add(sig)
             h, r, lo, hi = p
             taken = set(plan_moves) | set(chosen)
             opts = []
@@ -296,10 +296,44 @@ def smart_plan(st, ctx, cands):
                 newly += base[a]
         return (wtot - iw) - NEWLY_W * st.deps[did]['criticality'] * newly
 
+    items = sorted(cands.items(), key=lambda kv: -info(kv[0][0], kv[0][1])[2])
+    if ctx.slots >= len(cands):
+        # room for every pair: no ranking is needed, only a good version for each
+        for (did, key), (opens, vers) in items:
+            if ctx.left() <= 0 or ctx.late():
+                break
+            scale = st.next_gap(did, day) ** GAP if GAP else 1.0
+            vs3 = vers if len(vers) <= 3 else [vers[0], vers[-2], vers[-1]]
+            best = []
+            for vt, vs in vs3:
+                best.append((net_move(did, key, vt) * scale, vt, vs))
+            best.sort(key=lambda x: (-x[0], x[1]))
+            done = False
+            for net, vt, vs in best:
+                root = {key: (vs, vt)}
+                if ctx.extra_cost(root) <= ctx.left() and ctx.broken_inc(did, root) is None:
+                    commit(ctx, did, root)
+                    done = True
+                    break
+            if not done and not ctx.late() and time.time() - ctx.t0 < SOFT:
+                for net, vt, vs in best[:2]:
+                    sols = ctx.solutions(did, {key: (vs, vt)}, False, limit=1)
+                    if sols:
+                        commit(ctx, did, sols[0])
+                        break
+        ctx.t_opts = ctx.t_greedy = time.time() - ctx.t0
+        exact_fill(st, ctx, cands, net_move)
+        if os.environ.get('PLAN_DEBUG'):
+            import sys
+            print('PLAN', day, 'slots', ctx.slots, 'pairs', len(cands), 'rich total %.3f' % (time.time() - ctx.t0), file=sys.stderr, flush=True)
+        return
+    keep = 8 * ctx.slots + 100
+    if len(items) > keep:
+        items = items[:keep]
     sig_pairs = {}       # signature (frozenset of items) -> {pair: (net, solution)}
     pair_sigs = {}
     by_item = {}
-    for (did, key), (opens, vers) in sorted(cands.items(), key=lambda kv: -info(kv[0][0], kv[0][1])[2]):
+    for (did, key), (opens, vers) in items:
         scale = st.next_gap(did, day) ** GAP if GAP else 1.0
         mends = 0
         vcap = VCAP if ctx.slots < len(cands) else 3
@@ -411,7 +445,7 @@ def exact_fill(st, ctx, cands, net_move):
                 break
             if key in ctx.chosen.get(did, {}):
                 continue
-            vers = sorted(cands[(did, key)][1], key=lambda x: -net_move(did, key, x[0]))
+            vers = cands[(did, key)][1][::-1]
             for vt, vs in vers:
                 sols = ctx.solutions(did, {key: (vs, vt)}, True, limit=1)
                 if sols:
