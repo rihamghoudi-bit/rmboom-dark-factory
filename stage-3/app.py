@@ -596,6 +596,7 @@ class Service:
         self.replay_result = None
         self.compat = 0
         self.importing = False
+        self.pastlock = threading.Lock()
         self.cv = threading.Condition()
         self.iolock = threading.Lock()
         self.pending = []
@@ -1154,7 +1155,10 @@ class Service:
             if caller != 'ops':
                 return None
             q = self.qdict(u.query)
-            return None if q is None else (st.cache.get(('summary', q.get('as_of'))) or st.pcache.get(('summary', q.get('as_of'))))
+            if q is None:
+                return None
+            hit = st.cache.get(('summary', q.get('as_of'))) or st.pcache.get(('summary', q.get('as_of')))
+            return hit or self.past_read(st, 'summary', caller, (), q)
         if path == '/exposures':
             if team is None and caller != 'ops':
                 return None
@@ -1164,15 +1168,33 @@ class Service:
                     return None
                 q[k] = v[0]
             k = ('exp', caller if team else 'ops', tuple(sorted(q.items())))
-            return st.cache.get(k) or st.pcache.get(k)
+            return st.cache.get(k) or st.pcache.get(k) or self.past_read(st, 'exposures', caller, (), q)
         if path.startswith('/deployments/') and path.count('/') == 2:
             did = path[13:]
             d = st.deps.get(did)
             if d is None or (team is not None and d['team_id'] != team) or (team is None and caller != 'ops'):
                 return None
             q = self.qdict(u.query)
-            return None if q is None else (st.cache.get(('dep', did, q.get('as_of'))) or st.pcache.get(('dep', did, q.get('as_of'))))
+            if q is None:
+                return None
+            hit = st.cache.get(('dep', did, q.get('as_of'))) or st.pcache.get(('dep', did, q.get('as_of')))
+            return hit or self.past_read(st, 'get_dep', caller, (did,), q)
         return None
+
+    def past_read(self, st, name, caller, ids, q):
+        """A read of a day that has ended needs nothing a later request can change, so it is
+        answered without the mutation lock; anything unusual goes the ordinary way."""
+        s = q.get('as_of')
+        if s is None or not re.fullmatch(r'[0-9]{1,9}', s):
+            return None
+        a = int(s)
+        if not st.floor <= a < st.highest:
+            return None
+        try:
+            with self.pastlock:          # one fill at a time: concurrent cold fills only slow each other
+                return getattr(self, 'h_' + name)(st, caller, ids, q)
+        except Exception:
+            return None
 
     @staticmethod
     def qdict(qs):

@@ -11,8 +11,8 @@ POLICY = os.environ.get('POLICY', '')
 VARIANT = os.environ.get('VARIANT', 'look')
 NEWLY_W = float(os.environ.get('NEWLY_W', '1'))
 GAP = float(os.environ.get('GAP', '0.5'))
-BUDGET = float(os.environ.get('PLAN_BUDGET', '0.8'))      # seconds a plan may take
-SOFT = float(os.environ.get('PLAN_SOFT', '0.15'))   # seconds after which no more bundle options are searched
+BUDGET = float(os.environ.get('PLAN_BUDGET', '0.5'))      # seconds a plan may take
+SOFT = float(os.environ.get('PLAN_SOFT', '0.12'))   # seconds after which no more bundle options are searched
 VCAP = int(os.environ.get('PLAN_VCAP', '30'))   # versions of one package considered per deployment
 FORK_AT = int(os.environ.get('PLAN_FORK_AT', '1000000000'))   # candidate pairs from which a plan is searched in a child process
 KEEPX = int(os.environ.get('PLAN_KEEPX', '40'))
@@ -284,10 +284,15 @@ def commit(ctx, did, sol):
     ctx.fail.clear()
     cur.update(sol)
     mq = ctx.mrq.setdefault(did, {})
+    new = []
     for k, (vs, vt) in sol.items():
-        ctx.selected.add(item(did, k, vt))
+        it = item(did, k, vt)
+        if it not in ctx.selected:
+            ctx.selected.add(it)
+            new.append(it)
         for (r, lo, hi) in ctx.st.reqs.get((k, vt), ()):
             mq.setdefault(r, []).append((k, lo, hi))
+    return new
 
 
 def smart_plan(st, ctx, cands):
@@ -401,8 +406,11 @@ def smart_plan(st, ctx, cands):
         scale = st.next_gap(did, day) ** GAP if GAP else 1.0
         dv = st.deps[did].get('ver', 0)
         hit = oc.get((did, key))
+        nets = None
         if hit is not None and hit[0] == wv and hit[1] == dv:
             opts = hit[2]
+            if hit[3] == day // 3:
+                nets = hit[4]
         else:
             opts = []
             degraded = False
@@ -428,9 +436,14 @@ def smart_plan(st, ctx, cands):
                 for sol in sols:
                     opts.append((frozenset(item(did, k, v[1]) for k, v in sol.items()), sol))
             if not degraded and not ctx.late():
-                oc[(did, key)] = (wv, dv, opts)
-        for S, sol in opts:
-            net = sum(net_move(did, k, v[1]) for k, v in sol.items()) * scale
+                oc[(did, key)] = [wv, dv, opts, -1, None]
+        if nets is None:
+            nets = [sum(net_move(did, k, v[1]) for k, v in sol.items()) for S, sol in opts]
+            e = oc.get((did, key))
+            if e is not None and e[2] is opts:
+                e[3], e[4] = day // 3, nets
+        for (S, sol), n0 in zip(opts, nets):
+            net = n0 * scale
             sig_pairs.setdefault(S, {})[(did, key)] = (net, sol)
             pair_sigs.setdefault((did, key), []).append(S)
     for S in sig_pairs:
@@ -479,6 +492,7 @@ def smart_plan(st, ctx, cands):
         members = sorted(((net, p, sol) for p, (net, sol) in sig_pairs[S].items() if p in pending),
                          key=lambda x: (-x[0], x[1]))
         applied = 0
+        touched = set()
         for nonneg in (True, False):
             if not nonneg and applied:
                 break
@@ -493,15 +507,16 @@ def smart_plan(st, ctx, cands):
                         ctx.broken(did, {**cur, **sol}) is not None:
                     sig_pairs[S].pop(p, None)
                     continue
-                before = set(ctx.selected)
-                commit(ctx, did, sol)
+                new = commit(ctx, did, sol)
                 applied += 1
                 for k in sol:
-                    finish((did, k))
-                for it in ctx.selected - before:
-                    for S2 in by_item.get(it, ()):
-                        if S2 is not S:
-                            refresh(S2)
+                    pending.discard((did, k))
+                    touched.update(pair_sigs.get((did, k), ()))
+                for it in new:
+                    touched.update(by_item.get(it, ()))
+        for S2 in touched:
+            if S2 is not S:
+                refresh(S2)
         if applied:
             refresh(S)
     ctx.t_greedy = time.time() - ctx.t0
